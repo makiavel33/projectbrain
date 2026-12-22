@@ -255,7 +255,7 @@ def test_artifact_metadata_claim_is_accepted_unverified(env):
 
 def test_search_flags_file_changed_since_sync(env):
     result = call(env.bridge, "projectbrain_search", project="demo_app", query="schema")["results"][0]
-    assert (result["is_current"], result["source_changed"]) == (True, False)
+    assert (result["is_current"], result.get("source_changed", False)) == (True, False)
     (env.root / "storage.md").write_text("mudou")
     result = call(env.bridge, "projectbrain_search", project="demo_app", query="schema")["results"][0]
     assert (result["is_current"], result["source_changed"]) == (False, True)

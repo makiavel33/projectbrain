@@ -164,3 +164,16 @@ def test_lexical_cli_needs_no_models_and_obeys_kill_switch(env):
 def test_writeback_without_checkpoint_says_so(env):
     result = json.loads(cli(env, "projectbrain.agent", "writeback", "demo_app", "--decisions", "use sqlite").stdout)
     assert result["checkpoint_created"] is False and "No checkpoint created" in result["reason"]
+
+
+def test_search_reply_is_compact_but_keeps_warnings(env):
+    root, config, store = env
+    Brain(load_config(config, only="demo_app"), None, store).ingest("demo_app")
+    bridge = ProjectBrainMCPBridge(config, store)
+    hit = call(bridge, "projectbrain_search", project="demo_app", query="storage")["results"][0]
+    assert set(hit) == {"statement", "evidence_class", "citation"}
+    full = call(bridge, "projectbrain_search", project="demo_app", query="storage", details=True)["results"][0]
+    assert full["file_hash"] and full["authority_rank"] == 50
+    (root / "README.md").write_text("storage changed\n")
+    hit = call(bridge, "projectbrain_search", project="demo_app", query="storage")["results"][0]
+    assert hit["source_changed"] is True and hit["is_current"] is False

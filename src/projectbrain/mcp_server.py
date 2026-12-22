@@ -80,7 +80,7 @@ MCP_TOOLS_DEFINITIONS = [
     },
     {
         "name": "projectbrain_search",
-        "description": "Keyword (BM25) search over the technical memory, with citation, evidence class and authority. Prefer exact terms and identifiers.",
+        "description": "Keyword (BM25) search over the technical memory, with citation, evidence class and authority. Prefer exact terms and identifiers. Live code and tests outrank any result; missing fields mean default values.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -88,6 +88,7 @@ MCP_TOOLS_DEFINITIONS = [
                 "query": {"type": "string", "description": "Technical query or question about the architecture/implementation"},
                 "limit": {"type": "integer", "default": 5, "description": "Maximum number of results (1 to 10)"},
                 "current_only": {"type": "boolean", "default": False, "description": "If true, restrict to current, non-superseded evidence"},
+                "details": {"type": "boolean", "default": False, "description": "Include hashes, commit and scores"},
             },
             "required": ["project", "query"],
         },
@@ -210,6 +211,19 @@ def audit_log(
     LOG.info(json.dumps(info, ensure_ascii=False))
 
 
+# Values that tell the reader nothing; absent means default.
+SEARCH_DEFAULTS = {"source_role": "source", "authority_rank": 50, "verification_status": "N/A", "source_changed": False}
+SEARCH_DETAILS_ONLY = {"project", "file_hash", "git_commit", "score", "rank_score", "text_truncated"}
+
+
+def compact_result(item: dict) -> dict:
+    """Keep the text, its citation and every warning; drop empty, default and audit fields."""
+    return {
+        key: value for key, value in item.items()
+        if key not in SEARCH_DETAILS_ONLY and value not in (None, "", [], {}) and SEARCH_DEFAULTS.get(key, object()) != value
+    }
+
+
 class ProjectBrainMCPBridge:
     """MCP protocol adapter with scoped checkpoint writeback."""
 
@@ -302,6 +316,7 @@ class ProjectBrainMCPBridge:
                     query=arguments.get("query", ""),
                     limit=arguments.get("limit", 5),
                     current_only=arguments.get("current_only", False),
+                    details=arguments.get("details", False) is True,
                 )
             elif name == "projectbrain_preflight":
                 res = self._tool_preflight(
@@ -351,7 +366,7 @@ class ProjectBrainMCPBridge:
             )
 
             return {
-                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}],
                 "isError": False,
             }
         except Exception as exc:
@@ -482,7 +497,7 @@ class ProjectBrainMCPBridge:
         except OSError:
             return True
 
-    def _tool_search(self, project: str, query: str, limit: int = 5, current_only: bool = False) -> dict:
+    def _tool_search(self, project: str, query: str, limit: int = 5, current_only: bool = False, details: bool = False) -> dict:
         """projectbrain_search implementation with structured evidence contract and deterministic capping.
         
         Uses lexical search (SQLite FTS5/BM25) by default - no models or CUDA required.
@@ -558,24 +573,25 @@ class ProjectBrainMCPBridge:
                 "rank_score": round(r.get("rank_score", 0.0), 4),
                 "text_truncated": text_truncated,
             }
-            formatted_results.append(evidence_item)
+            formatted_results.append(evidence_item if details else compact_result(evidence_item))
             if len(formatted_results) >= safe_limit:
                 break
 
         indexed = bool(formatted_results) or brain.lexical.has_project(project)
         reason = None if indexed else f"Project '{project}' is not indexed yet; run: projectbrain ingest {project} --lexical"
-        return {
+        response = {
             "available": True,
             "indexed": indexed,
-            "reason": reason,
-            "project": project,
-            "query": redact_secrets(query),
             "result_count": len(formatted_results),
             "truncated": truncated_any,
             "results": formatted_results,
-            "precedence_policy": PRECEDENCE_POLICY,
             "execution_policy": EXECUTION_POLICY,
         }
+        if reason:
+            response["reason"] = reason
+        if details:
+            response.update(project=project, query=redact_secrets(query), precedence_policy=PRECEDENCE_POLICY)
+        return response
 
     def _tool_preflight(self, project: str, task: str, agent: str = "codex") -> dict:
         """projectbrain_preflight implementation.
