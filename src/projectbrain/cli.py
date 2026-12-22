@@ -19,8 +19,10 @@ def main():
     for name in ("ingest", "search", "context", "status"):
         p = sub.add_parser(name)
         p.add_argument("project")
-        if name in ("ingest", "search"):
-            p.add_argument("--lexical", action="store_true", help="Keyword index only; no models are loaded")
+        if name != "status":
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--semantic", action="store_true", help="Also use the embedding model (loads it)")
+            mode.add_argument("--lexical", action="store_true", help="Keywords only; this is the default")
         if name in ("search", "context"):
             p.add_argument("query")
         if name == "context":
@@ -37,23 +39,23 @@ def main():
             killed, reason = check_kill_switch(args.store)
             if killed:
                 raise RuntimeError(reason)
-        lexical = getattr(args, "lexical", False)
-        models = None if lexical or args.command == "status" else Models(args.device)
+        semantic = getattr(args, "semantic", False)
+        models = Models(args.device) if semantic else None
         brain = Brain(load_config(args.config), models, args.store)
         if args.command == "ingest":
             out = brain.ingest(args.project)
         elif args.command == "search":
-            if lexical:
-                out = brain.search(args.project, args.query, args.limit, use_lexical=True)
-            else:
+            if semantic:
                 out = brain.hybrid_search(args.project, args.query, args.limit)
+            else:
+                out = brain.search(args.project, args.query, args.limit, use_lexical=True)
         elif args.command == "context":
-            out = brain.context(args.project, args.query, args.token_budget, hybrid=True)
+            out = brain.context(args.project, args.query, args.token_budget, use_lexical=not semantic, hybrid=semantic)
         else:
             out = brain.status(args.project)
         print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=2))
     except ModuleNotFoundError as exc:
-        logging.error("%s. Semantic search needs: pip install -e '.[semantic]'; or use --lexical", exc)
+        logging.error("%s. Semantic search needs: pip install -e '.[semantic]'; or drop --semantic", exc)
         raise SystemExit(1)
     except Exception as exc:
         logging.error("%s: %s", type(exc).__name__, exc)

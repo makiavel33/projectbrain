@@ -14,7 +14,7 @@ from .core import Brain, Models, candidates, load_config
 
 
 # Raise when indexing rules change, so unchanged sources are checked again once.
-INDEX_RULES_VERSION = 3
+INDEX_RULES_VERSION = 4
 
 
 def source_fingerprint(config: dict, config_path: Path, projects: list[str]) -> str:

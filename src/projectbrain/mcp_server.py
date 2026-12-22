@@ -585,7 +585,7 @@ class ProjectBrainMCPBridge:
                 break
 
         indexed = bool(formatted_results) or brain.lexical.has_project(project)
-        reason = None if indexed else f"Project '{project}' is not indexed yet; run: projectbrain ingest {project} --lexical"
+        reason = None if indexed else f"Project '{project}' is not indexed yet; run: projectbrain ingest {project}"
         response = {
             "available": True,
             "indexed": indexed,

@@ -250,6 +250,98 @@ def chunks(text: str, max_chars: int = 1200, overlap: int = 150, code: bool = Fa
     return result
 
 
+CODE_CHUNK_VERSION = 2  # raise when split_code changes, so indexed code is split again
+CODE_CHUNK_CHARS = 700
+_CODE_LANGUAGES = {
+    ".rs": "rust", ".ts": "script", ".tsx": "script", ".js": "script", ".jsx": "script",
+    ".go": "other", ".java": "other", ".kt": "other",
+}
+_DECLARATION = {
+    "rust": re.compile(
+        r"""^ {0,8}(?:pub(?:\([^)]*\))? +)?(?:default +|async +|unsafe +|const +(?=fn|unsafe|async|extern)|extern +"[^"]*" +)*"""
+        r"""(?:fn|struct|enum|union|trait|impl|mod|macro_rules!)(?=\W)"""),
+    "script": re.compile(
+        r"""^(?:export +)?(?:default +)?(?:declare +|abstract +|async +)*(?:(?:function|class|interface|enum)\b|type +\w+"""
+        r"""|(?:const|let) +\w+[^=\n]*= *(?:async\b|function\b|\(|memo\(|forwardRef|useCallback))"""),
+    "other": re.compile(
+        r"""^(?: {0,8}|\t{0,2})(?:func +[\w(]|(?:(?:public|private|protected|internal|static|final|open|override|suspend|abstract|data|sealed|synchronized) +)*"""
+        r"""(?:class|interface|enum|record|object|fun)\b|(?:(?:public|private|protected|static|final|synchronized|abstract) +)+[\w<>\[\], ?.]+\()"""),
+}
+_LEADING_NOTE = re.compile(r"^\s*(?:///|//|#!?\[|/\*|\*|@\w)")
+_CONTAINER = re.compile(r"\b(?:impl|trait|class|object|interface|mod)\b")
+
+
+def split_code(text: str, suffix: str, max_chars: int = CODE_CHUNK_CHARS, overlap: int = 80):
+    """Split brace languages at declarations, keeping comments with their function.
+
+    Small neighbours share a chunk. Every later part of a long function repeats its
+    signature, and methods repeat the line of the impl or class that holds them.
+    """
+    pattern = _DECLARATION[_CODE_LANGUAGES[suffix]]
+    lines = text.splitlines(keepends=True)
+    sections, parents = [], []
+    for index, line in enumerate(lines):
+        if not pattern.match(line):
+            continue
+        indent = len(line) - len(line.lstrip())
+        signature = line.strip().rstrip("{").strip()[:200]
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        header = [name for _, name in parents]
+        if line.rstrip().endswith("{") and _CONTAINER.search(signature):
+            parents.append((indent, signature))
+        floor = sections[-1][0] + 1 if sections else 0
+        while index > floor and _LEADING_NOTE.match(lines[index - 1]):
+            index -= 1
+        sections.append((index, header, signature))
+    if not sections:
+        return chunks(text)
+    if sections[0][0] > 0:
+        sections.insert(0, (0, [], ""))
+
+    result, pending, first, context = [], "", 0, []
+
+    def emit(line_index, header, body):
+        if body.strip():
+            result.append((line_index + 1, "\n".join([*header, body.strip("\n")])))
+
+    for (start, header, signature), end in zip(sections, [s[0] for s in sections[1:]] + [len(lines)]):
+        section = "".join(lines[start:end])
+        if pending and (len(pending) + len(section) > max_chars or header != context):
+            emit(first, context, pending)
+            pending = ""
+        if len(section) <= max_chars:
+            if not pending:
+                first, context = start, header
+            pending += section
+            continue
+        full_header = [*header, signature] if signature else header
+        room = max(200, max_chars - sum(len(name) + 1 for name in full_header))
+        part, part_start = [], start
+        for number in range(start, end):
+            for offset in range(0, len(lines[number]), room):
+                piece = lines[number][offset:offset + room]
+                if part and sum(map(len, part)) + len(piece) > room:
+                    emit(part_start, header if part_start == start else full_header, "".join(part))
+                    kept = []
+                    while part and len(part[-1]) + sum(map(len, kept)) <= overlap:
+                        kept.insert(0, part.pop())
+                    part, part_start = kept, number - len(kept)
+                part.append(piece)
+        emit(part_start, header if part_start == start else full_header, "".join(part))
+    if pending:
+        emit(first, context, pending)
+    return result
+
+
+def split_source(path: Path, text: str):
+    """Pick the splitter for a file."""
+    suffix = path.suffix.lower()
+    if suffix in _CODE_LANGUAGES:
+        return split_code(text, suffix)
+    return chunks(text, code=suffix == ".py")
+
+
 def commit(root: Path):
     try:
         return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=True).stdout.strip()
@@ -386,6 +478,15 @@ class LexicalIndex:
         conn.commit()
         conn.close()
     
+    def get_meta(self, key: str) -> str | None:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute("SELECT value FROM lexical_meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("INSERT OR REPLACE INTO lexical_meta (key, value) VALUES (?, ?)", (key, value))
+
     def has_project(self, project: str) -> bool:
         conn = sqlite3.connect(self.db_path)
         try:
@@ -527,7 +628,7 @@ class LexicalIndex:
                         authority_rank = item.get("authority_rank", 50)
                         digest = hashlib.sha256(text.encode()).hexdigest()
                         
-                        parts = chunks(text, code=path.suffix.lower() == ".py")
+                        parts = split_source(path, text)
                         for line, part in parts:
                             temp_lexical.index_document(
                                 project=project,
@@ -773,6 +874,7 @@ class Brain:
             }
         conn.close()
         
+        stale_split = self.lexical.get_meta(f"code_chunks:{project}") != str(CODE_CHUNK_VERSION)
         seen = set()
         
         for item in source_sets:
@@ -791,11 +893,12 @@ class Brain:
                 digest = hashlib.sha256(text.encode()).hexdigest()
                 
                 existing = existing_docs.get(source)
-                if existing and existing["source_path"] == str(path) and existing["file_hash"] == digest and existing["evidence_class"] == evidence_class and existing["source_role"] == source_role and existing["authority_rank"] == authority_rank:
+                resplit = stale_split and path.suffix.lower() in _CODE_LANGUAGES
+                if existing and not resplit and existing["source_path"] == str(path) and existing["file_hash"] == digest and existing["evidence_class"] == evidence_class and existing["source_role"] == source_role and existing["authority_rank"] == authority_rank:
                     stats["unchanged"] += 1
                     continue
                 
-                parts = chunks(text, code=path.suffix.lower() == ".py")
+                parts = split_source(path, text)
                 if not parts:
                     if source in existing_docs:
                         self.lexical.replace_source(project, source, [])
@@ -821,6 +924,7 @@ class Brain:
             conn.close()
             stats["deleted"] += 1
         
+        self.lexical.set_meta(f"code_chunks:{project}", str(CODE_CHUNK_VERSION))
         return stats
 
     def _ingest_vector(self, project):
@@ -854,10 +958,10 @@ class Brain:
                 seen.add(source)
                 digest = hashlib.sha256(text.encode()).hexdigest()
                 old = existing.get(source, [])
-                if old and all(p.payload.get("file_hash") == digest and p.payload.get("source_path", str(path)) == str(path) and p.payload.get("evidence_class", "reference") == evidence_class and p.payload.get("source_role") == source_role and p.payload.get("authority_rank") == authority_rank and p.payload.get("index_schema_version") == INDEX_SCHEMA_VERSION for p in old):
+                if old and all(p.payload.get("file_hash") == digest and p.payload.get("source_path", str(path)) == str(path) and p.payload.get("evidence_class", "reference") == evidence_class and p.payload.get("source_role") == source_role and p.payload.get("authority_rank") == authority_rank and p.payload.get("index_schema_version") == INDEX_SCHEMA_VERSION and (path.suffix.lower() not in _CODE_LANGUAGES or p.payload.get("code_chunks") == CODE_CHUNK_VERSION) for p in old):
                     stats["unchanged"] += 1
                     continue
-                parts = chunks(text, code=path.suffix.lower() == ".py")
+                parts = split_source(path, text)
                 if not parts:
                     if old:
                         self.client.delete(self.collection, points_selector=[p.id for p in old], wait=True)
@@ -870,7 +974,7 @@ class Brain:
                     uid = hashlib.sha256(f"{project}\0{source}\0{i}".encode()).hexdigest()[:32]
                     import uuid
                     pid = str(uuid.UUID(uid))
-                    points.append(PointStruct(id=pid, vector=vector, payload={"project": project, "source": source, "source_path": str(path), "evidence_class": evidence_class, "source_role": source_role, "authority_rank": authority_rank, "file_hash": digest, "source_mtime": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(), "indexed_at": stamp, "git_commit": git_commit, "type": path.suffix.lower().lstrip("."), "status": "active", "line": line, "text": part, "index_schema_version": INDEX_SCHEMA_VERSION}))
+                    points.append(PointStruct(id=pid, vector=vector, payload={"project": project, "source": source, "source_path": str(path), "evidence_class": evidence_class, "source_role": source_role, "authority_rank": authority_rank, "file_hash": digest, "source_mtime": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(), "indexed_at": stamp, "git_commit": git_commit, "type": path.suffix.lower().lstrip("."), "status": "active", "line": line, "text": part, "index_schema_version": INDEX_SCHEMA_VERSION, "code_chunks": CODE_CHUNK_VERSION}))
                 self.client.upsert(self.collection, points=points, wait=True)
                 stale = {p.id for p in old} - {p.id for p in points}
                 if stale:

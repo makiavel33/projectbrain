@@ -156,6 +156,8 @@ def test_lexical_cli_needs_no_models_and_obeys_kill_switch(env):
     del healthy["projects"]["demo_video"]
     env[1].write_text(json.dumps(healthy))
     assert cli(env, "projectbrain.cli", "ingest", "demo_app", "--lexical").returncode == 0
+    plain = cli(env, "projectbrain.cli", "search", "demo_app", "storage")
+    assert json.loads(plain.stdout)[0]["source"] == "README.md"
     found = cli(env, "projectbrain.cli", "search", "demo_app", "storage", "--lexical")
     assert json.loads(found.stdout)[0]["source"] == "README.md"
     assert cli(env, "projectbrain.cli", "search", "demo_app", "storage", "--lexical", PROJECTBRAIN_KILL_SWITCH="1").returncode == 1
@@ -244,3 +246,59 @@ def test_hybrid_search_fuses_both_rankings_without_reranker(env):
     assert "raid parser" in brain.context("demo_app", "raid", hybrid=True)
     assert models.reranked == 0
     brain.client.close()
+
+
+RUST = """use std::fmt;
+
+const MAX: usize = 3;
+
+/// Resolves owners.
+pub struct Resolver { id: u32 }
+
+impl Resolver {
+    /// Links an owner.
+    #[inline]
+    pub fn observe_owner(&mut self, id: u32) -> bool {
+""" + "".join(f"        let step_{n} = id + {n};\n" for n in range(60)) + """        id > 0
+    }
+}
+"""
+
+
+def test_rust_is_split_by_function_with_its_signature():
+    from projectbrain.core import split_code
+    parts = split_code(RUST, ".rs")
+    body = [part for _, part in parts if "step_" in part]
+    assert len(body) > 1 and all("impl Resolver" in part and "fn observe_owner" in part for part in body)
+    assert "/// Links an owner." in body[0]
+    assert all(len(part) <= 1000 for _, part in parts)
+
+
+@pytest.mark.parametrize("suffix,text", [
+    (".rs", RUST),
+    (".ts", "import a from 'a';\nexport const f = (x: number) => {\n  return x;\n};\nexport interface P {\n  a: string;\n}\n" * 20),
+    (".java", "class A {\n    // note\n    private int run(int x) {\n        return x;\n    }\n}\n" * 30),
+    (".go", "package a\n\nfunc (s *S) Run() int {\n\treturn 1\n}\n" * 30),
+    (".kt", "class A {\n    override fun run() = 1\n}\n" * 30),
+    (".js", "var a = '" + "x" * 5000 + "';\nfunction f() {}\n"),
+])
+def test_code_split_loses_no_text_and_cites_real_lines(suffix, text):
+    from projectbrain.core import split_code
+    parts = split_code(text, suffix)
+    lines = text.splitlines()
+    joined = "".join("".join(part.split()) for _, part in parts)
+    assert all("".join(line.split())[:60] in joined for line in lines)
+    assert sum(len(part) for _, part in parts) >= len(text) * 0.9
+    assert all(1 <= number <= len(lines) for number, _ in parts)
+
+
+def test_code_already_indexed_is_split_again_once(env, monkeypatch):
+    from projectbrain import core
+    root, config, store = env
+    (root / "a.rs").write_text(RUST)
+    brain = Brain(load_config(config, only="demo_app"), None, store)
+    brain.ingest("demo_app")
+    assert brain.ingest("demo_app")["updated"] == 0
+    monkeypatch.setattr(core, "CODE_CHUNK_VERSION", 99)
+    assert brain.ingest("demo_app")["updated"] == 1
+    assert brain.ingest("demo_app")["updated"] == 0

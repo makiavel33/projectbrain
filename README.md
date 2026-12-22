@@ -4,10 +4,11 @@ Local RAG for software repositories. It indexes documentation and code and hands
 
 ## Features
 
-- Hybrid search in the CLI: keywords plus semantic search (Qdrant + Qwen3 Embedding 0.6B)
+- Optional hybrid search in the CLI: keywords plus semantic search (Qdrant + Qwen3 Embedding 0.6B)
 - Keyword search (SQLite FTS5 / BM25), which needs no GPU or models at query time; the MCP server uses it
 - Search tuned for questions in English and Portuguese
 - Incremental indexing by SHA-256 hash
+- Code split by function for Python, Rust, TypeScript, JavaScript, Go, Java and Kotlin
 - Citations in the `project:path#Lline` format
 - Evidence classes, authority ranking and checkpoints of past work
 - Secret filter for files and snippets (not infallible: review folders before indexing)
@@ -28,16 +29,16 @@ cp projects.example.yaml projects.yaml
 Point `projects.yaml` at your project folders, then build the keyword index. This needs no models and is all the MCP server uses:
 
 ```bash
-.venv/bin/projectbrain ingest demo_app --lexical
-.venv/bin/projectbrain search demo_app "configuration" --lexical
+.venv/bin/projectbrain ingest demo_app
+.venv/bin/projectbrain search demo_app "configuration"
 ```
 
 For hybrid search, install the model dependencies. The first run downloads about 1.2 GB:
 
 ```bash
 .venv/bin/pip install -e '.[semantic]'
-.venv/bin/projectbrain ingest demo_app
-.venv/bin/projectbrain search demo_app "how does the configuration work?"
+.venv/bin/projectbrain ingest demo_app --semantic
+.venv/bin/projectbrain search demo_app "how does the configuration work?" --semantic
 ```
 
 ## Use with Claude Code
@@ -69,6 +70,17 @@ projects:
 ```
 
 `projectbrain-supervisor <project> <task> --run-tests` runs the project's pytest suite, which executes its code. It returns `APPROVED` only if the suite passes, `BLOCKED` if it fails, and `UNVERIFIED` if it was not run.
+
+## Measured results
+
+Measured on seven private projects with questions written by a separate AI agent that did not use ProjectBrain. An answer counts only if the exact line is in the text sent back (top 5 results).
+
+| Question set | Right file | Exact line delivered | Time |
+|---|---|---|---|
+| Realistic questions (40) | 37 | 30 | 30 ms |
+| Deliberately hard questions (45) | 33 | 26 | 25 ms |
+
+On the realistic set, keyword search beat hybrid search (30 against 27) at about an eighth of the time, so it is the default. Search was tuned while looking at these questions, so expect somewhat lower results on new ones. The private questions are not in this repository.
 
 ## Known limitations
 
