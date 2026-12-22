@@ -74,3 +74,7 @@ projects:
 - The secret filter skips the whole file when it finds something that looks like a literal secret.
 - `VERIFIED` means the linked tests passed, not that they prove the statement.
 - `.gitignore` is not read; use `include` patterns or the built-in exclusions.
+
+## License
+
+[MIT](LICENSE)
