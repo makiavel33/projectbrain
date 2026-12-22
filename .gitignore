@@ -1,0 +1,10 @@
+.venv/
+.data/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.egg-info/
+benchmark_results.json
+projects.yaml
+.env
+KILL_SWITCH
