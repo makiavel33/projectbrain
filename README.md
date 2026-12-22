@@ -1,5 +1,7 @@
 # ProjectBrain
 
+[![tests](https://github.com/makiavel33/projectbrain/actions/workflows/tests.yml/badge.svg)](https://github.com/makiavel33/projectbrain/actions/workflows/tests.yml)
+
 Local RAG for software repositories. It indexes documentation and code and hands AI assistants cited context over MCP.
 
 ## Features
