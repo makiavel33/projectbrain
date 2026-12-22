@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -43,7 +44,7 @@ from .agent import (
     resolve_default_store,
     is_gate_open,
 )
-from .core import Brain, Models, candidates, commit, load_config, DENY_DIR, DENY_NAME, SENSITIVE, INDEX_SCHEMA_VERSION, LexicalIndex
+from .core import Brain, Models, candidates, commit, load_config, DENY_DIR, DENY_NAME, contains_secret, is_denied_name, INDEX_SCHEMA_VERSION, LexicalIndex
 
 LOG = logging.getLogger(__name__)
 
@@ -211,11 +212,14 @@ def is_path_safe_and_within_project(path: Path, root: Path, allowed_sources: Lis
 
     # Check project isolation: must be within root or one of allowed_sources
     within_root = False
+    inside = ()
     all_bases = [root.resolve()] + [s.resolve() for s in allowed_sources]
     for base in all_bases:
         try:
             if resolved == base or (base.is_dir() and resolved.is_relative_to(base)):
                 within_root = True
+                # Folders above the project say nothing about its content.
+                inside = (resolved.name,) if resolved == base and base.is_file() else resolved.relative_to(base).parts
                 break
         except (ValueError, AttributeError):
             continue
@@ -224,7 +228,7 @@ def is_path_safe_and_within_project(path: Path, root: Path, allowed_sources: Lis
         return False, f"Path {path} is outside allowed project sources (cross-project violation)"
 
     # Check deny rules
-    for part in resolved.parts:
+    for part in inside[:-1] if resolved.is_file() else inside:
         if part.startswith(".") and part not in {".", ".."}:
             if part in {".git", ".env"} or DENY_NAME.search(part):
                 return False, f"Path contains denied/hidden component: {part}"
@@ -232,7 +236,7 @@ def is_path_safe_and_within_project(path: Path, root: Path, allowed_sources: Lis
             return False, f"Path contains denied directory/name: {part}"
 
     name = resolved.name
-    if DENY_NAME.search(name) or name.startswith(".env"):
+    if name in {".git", ".env"} or name in DENY_DIR and not resolved.is_file() and inside or is_denied_name(name) and inside or name.startswith(".env"):
         return False, f"Denied file name or secret pattern: {name}"
 
     if resolved.is_file():
@@ -240,7 +244,7 @@ def is_path_safe_and_within_project(path: Path, root: Path, allowed_sources: Lis
             raw = resolved.read_bytes()
             if b"\0" in raw:
                 return False, f"Binary content not allowed in evidence inspection: {name}"
-            if SENSITIVE.search(raw.decode("utf-8", errors="ignore")):
+            if contains_secret(raw.decode("utf-8", errors="ignore"), resolved.suffix):
                 return False, f"File {name} contains unredacted credentials or private keys"
         except OSError as exc:
             return False, f"Error reading file {path}: {exc}"
@@ -257,15 +261,43 @@ def calculate_file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+TEST_RUNNERS = (
+    ("pytest",), ("py.test",), ("tox",), ("nox",),
+    ("cargo", "test"), ("cargo", "nextest"), ("go", "test"), ("npm", "test"), ("npm", "run", "test"),
+    ("pnpm", "test"), ("yarn", "test"), ("bun", "test"), ("npx", "jest"), ("npx", "vitest"),
+    ("jest",), ("vitest",), ("ctest",), ("make", "test"), ("make", "check"),
+    ("mvn", "test"), ("gradle", "test"), ("gradlew", "test"), ("flutter", "test"), ("dart", "test"),
+)
+
+
+def is_test_command(argv: List[str], configured: Optional[List[str]] = None) -> bool:
+    """Whether a command runs tests: a known runner or a project `test_commands` prefix."""
+    for entry in configured or []:
+        prefix = shlex.split(entry)
+        if argv[:len(prefix)] == prefix:
+            return True
+    # Flags that make a runner exit 0 without running any test.
+    if {"--collect-only", "--co", "--version", "--help", "-h", "--no-run", "--fixtures"} & set(argv):
+        return False
+    command = [Path(argv[0]).name, *argv[1:]]
+    if command[0] in {"uv", "poetry", "pipenv"} and command[1:2] == ["run"]:
+        command = command[2:]
+    if command and re.fullmatch(r"python[\d.]*", Path(command[0]).name) and command[1:2] == ["-m"]:
+        return command[2:3] in (["pytest"], ["unittest"])
+    return any(tuple(command[:len(runner)]) == runner for runner in TEST_RUNNERS)
+
+
 class SessionManager:
     """Manages engineering work sessions, programmatic validation and checkpoints."""
 
     def __init__(self, config_path: Optional[Path] = None, store_path: Optional[Path] = None):
         self.config_path = config_path or resolve_default_config()
         self.store_path = store_path or resolve_default_store()
-        self.config = load_config(self.config_path)
+        self.config = load_config(self.config_path, skip_invalid=True)
 
     def _project_info(self, project: str) -> Tuple[Path, List[Path]]:
+        if project in self.config.get("invalid_projects", {}):
+            raise ValueError(f"Project '{project}' has an invalid configuration: {self.config['invalid_projects'][project]}")
         if project not in self.config["projects"]:
             raise ValueError(f"Project '{project}' is not configured in projects.yaml")
         cfg = self.config["projects"][project]
@@ -312,7 +344,7 @@ class SessionManager:
         git_info = git_snapshot(root)
 
         initial_files: Dict[str, dict] = {}
-        for rel in ("pyproject.toml", "README.md", "demo_lab.py", "VERSION"):
+        for rel in ("pyproject.toml", "README.md", "VERSION"):
             fpath = root / rel
             if fpath.is_file() and not fpath.is_symlink():
                 try:
@@ -403,6 +435,7 @@ class SessionManager:
         if not command_argv:
             raise ValueError("Empty test command")
 
+        recognized = is_test_command(command_argv, self.config["projects"][project].get("test_commands"))
         start_time = datetime.now(timezone.utc)
         start_mono = time.perf_counter()
 
@@ -458,7 +491,8 @@ class SessionManager:
             "output_summary": summary_redacted,
             "working_directory": str(work_dir),
             "evidence_generated_by": "projectbrain_test_runner",
-            "machine_verified": (exit_code == 0),
+            "machine_verified": (exit_code == 0 and recognized),
+            "recognized_test_command": recognized,
             "claimed": False,
         }
 
@@ -680,7 +714,7 @@ class SessionManager:
             if current_hash != f_rec.get("sha256"):
                 checks["files_integrity"] = False
                 checks["details"].append(
-                    f"Stale/corrupted: file {f_rec.get('path')} teve hash alterado "
+                    f"Stale/corrupted: file {f_rec.get('path')} has a changed hash "
                     f"(recorded: {f_rec.get('sha256')[:8]}, current: {current_hash[:8]})"
                 )
 
@@ -695,7 +729,7 @@ class SessionManager:
             failing_tests = [t for t in tests if t.get("exit_code") != 0]
             if failing_tests:
                 checks["tests_verified"] = False
-                checks["details"].append(f"Failing tests detected ({len(failing_tests)} falharam)")
+                checks["details"].append(f"Failing tests detected ({len(failing_tests)} failed)")
             elif not trusted_passed:
                 checks["tests_verified"] = False
                 checks["details"].append("No test proven to pass in the ProjectBrain test runner (manual claims are not enough for VALIDATED)")

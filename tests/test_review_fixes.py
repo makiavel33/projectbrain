@@ -36,11 +36,11 @@ def env(tmp_path, monkeypatch):
     checkpoints.mkdir(parents=True)
     config = tmp_path / "projects.yaml"
     config.write_text(yaml.safe_dump({"projects": {
-        "demo_app": {"root": str(root), "sources": [
+        "demo_app": {"root": str(root), "test_commands": [f"{sys.executable} -c"], "sources": [
             {"name": "src", "path": str(root), "evidence_class": "current"},
             {"name": "checkpoints", "path": str(checkpoints), "include": ["*.md"], "evidence_class": "validated", "role": "checkpoint"},
         ]},
-        "demo_video": {"root": str(other)},
+        "demo_video": {"root": str(other), "test_commands": [f"{sys.executable} -c"]},
     }}))
 
     class Env:
@@ -293,11 +293,11 @@ def test_preflight_context_is_redacted(env):
 def test_sync_loads_models_only_when_sources_change(env, monkeypatch, capsys):
     loaded = []
 
-    def models(provider):
-        loaded.append(provider)
+    def models():
+        loaded.append("local")
         return FakeModels()
 
-    monkeypatch.setattr(sync_all, "get_models", models)
+    monkeypatch.setattr(sync_all, "Models", models)
     monkeypatch.setattr(sys, "argv", ["sync_all", "--config", str(env.config), "--store", str(env.store)])
     sync_all.main()
     sync_all.main()

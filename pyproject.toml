@@ -5,11 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "projectbrain"
 version = "0.1.0"
+description = "Local RAG for code repositories with an MCP server"
+readme = "README.md"
 requires-python = ">=3.10,<3.14"
-dependencies = ["qdrant-client>=1.12,<2", "sentence-transformers>=3.3,<6", "PyYAML>=6,<7", "torch>=2.3"]
+dependencies = ["PyYAML>=6,<7"]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10"]
+semantic = ["qdrant-client>=1.12,<2", "sentence-transformers>=3.3,<6", "torch>=2.3"]
+test = ["qdrant-client>=1.12,<2", "pytest>=8,<10"]
 
 [project.scripts]
 projectbrain = "projectbrain.cli:main"

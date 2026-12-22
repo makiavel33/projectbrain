@@ -40,7 +40,7 @@ def repository_evidence(root: Path) -> dict:
     """Independent local observations; no retrieved text is executed."""
     git = git_snapshot(root)
     files = {}
-    for relative in ('pyproject.toml', 'README.md', 'demo_lab.py'):
+    for relative in ('pyproject.toml', 'README.md'):
         path = root / relative
         if path.is_file() and not path.is_symlink():
             files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()

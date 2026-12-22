@@ -153,7 +153,7 @@ def get_repository_evidence(root: Path) -> dict:
     """Collect local inspection data independently of indexed memory."""
     git = git_snapshot(root)
     files = {}
-    for relative in ("pyproject.toml", "README.md", "demo_lab.py", "build_info.py"):
+    for relative in ("pyproject.toml", "README.md"):
         path = root / relative
         if path.is_file() and not path.is_symlink():
             try:
@@ -465,7 +465,7 @@ def execute_sync(brain: Brain, project: str, store_path: Path, enforce_gate: boo
     if enforce_gate:
         open_gate, reason = is_gate_open(project, store_path)
         if not open_gate:
-            emit_warning(f"Sync ignorado: {reason}")
+            emit_warning(f"Sync skipped: {reason}")
             return {
                 "project": project,
                 "available": False,
@@ -720,7 +720,10 @@ def main() -> None:
         os.environ.setdefault("HF_HOME", str(local_cache))
 
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, skip_invalid=args.command != "sync")
+        broken = config.get("invalid_projects", {}).get(getattr(args, "project", None))
+        if broken:
+            raise ValueError(broken)
     except Exception as exc:
         emit_warning(f"Failed to read configuration {args.config}: {exc}")
         result = {
@@ -820,7 +823,7 @@ def main() -> None:
                     decision=decision_text.strip(),
                 )
             
-            # Handle artifacts (Demo Video video ledger etc.)
+            # Handle artifacts
             if args.artifacts:
                 try:
                     artifacts = json_stdlib.loads(args.artifacts)
@@ -846,6 +849,12 @@ def main() -> None:
                 sess = sm.finish_session(session_id, validate=False)
                 checkpoint_id = None
             
+            reason = None
+            if checkpoint_id is None:
+                details = ((sess.get("validation_report") or {}).get("checks") or {}).get("details") or ["validation was not requested"]
+                reason = "No checkpoint created: " + "; ".join(details)
+                emit_warning(reason)
+
             append_gateway_log(args.log, {
                 "command": "writeback",
                 "project": args.project,
@@ -862,7 +871,9 @@ def main() -> None:
                 "agent": agent_name,
                 "session_id": session_id,
                 "checkpoint_id": checkpoint_id,
+                "checkpoint_created": checkpoint_id is not None,
                 "status": sess.get("status"),
+                "reason": reason,
             }, ensure_ascii=False, indent=2))
             
         except Exception as exc:
@@ -1042,7 +1053,7 @@ def main() -> None:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             sys.exit(0)
         elif args.command == "sync":
-            emit_warning(f"Sync ignorado: {reason}")
+            emit_warning(f"Sync skipped: {reason}")
             sync_res = {
                 "project": args.project,
                 "available": False,

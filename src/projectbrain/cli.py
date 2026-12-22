@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 
+from .agent import check_kill_switch
 from .core import Brain, Models, load_config
 
 
@@ -18,6 +19,8 @@ def main():
     for name in ("ingest", "search", "context", "status"):
         p = sub.add_parser(name)
         p.add_argument("project")
+        if name in ("ingest", "search"):
+            p.add_argument("--lexical", action="store_true", help="Keyword index only; no models are loaded")
         if name in ("search", "context"):
             p.add_argument("query")
         if name == "context":
@@ -30,16 +33,25 @@ def main():
         local_cache = args.config.resolve().parent / ".data" / "hf"
         if local_cache.exists():
             os.environ.setdefault("HF_HOME", str(local_cache))
-        brain = Brain(load_config(args.config), None if args.command == "status" else Models(args.device), args.store)
+        if args.command != "status":
+            killed, reason = check_kill_switch(args.store)
+            if killed:
+                raise RuntimeError(reason)
+        lexical = getattr(args, "lexical", False)
+        models = None if lexical or args.command == "status" else Models(args.device)
+        brain = Brain(load_config(args.config), models, args.store)
         if args.command == "ingest":
             out = brain.ingest(args.project)
         elif args.command == "search":
-            out = brain.search(args.project, args.query, args.limit)
+            out = brain.search(args.project, args.query, args.limit, use_lexical=lexical)
         elif args.command == "context":
             out = brain.context(args.project, args.query, args.token_budget)
         else:
             out = brain.status(args.project)
         print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=2))
+    except ModuleNotFoundError as exc:
+        logging.error("%s. Semantic search needs: pip install -e '.[semantic]'; or use --lexical", exc)
+        raise SystemExit(1)
     except Exception as exc:
         logging.error("%s: %s", type(exc).__name__, exc)
         raise SystemExit(1)

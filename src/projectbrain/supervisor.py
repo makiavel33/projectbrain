@@ -99,7 +99,7 @@ def run_supervisor_review(
     open_gate, gate_reason = is_gate_open(project, store_path)
     if open_gate:
         try:
-            brain = Brain(config, Models(), store_path)
+            brain = Brain(config, None, store_path)
             preflight_result = execute_preflight(
                 brain,
                 project,
@@ -108,6 +108,7 @@ def run_supervisor_review(
                 limit=2,
                 store_path=store_path,
                 enforce_gate=False,
+                use_lexical=True,
             )
         except Exception as exc:
             emit_warning(f"Failed to run preflight for supervisor: {exc}. Continuing with direct inspection.")
@@ -118,13 +119,13 @@ def run_supervisor_review(
     # Step 2: Independent current repository evidence
     repo_snapshot = get_repository_evidence(root)
 
-    # Optional read-only test check
+    # Optional: run the project test suite (executes project code)
     test_results = {"executed": False}
     if run_tests and repo_snapshot["test_files_present"] > 0:
-        # Run pytest in read-only / collect-only mode
         try:
-            cmd = ["pytest", "--collect-only", "-q"]
-            res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=30)
+            venv_python = root / ".venv" / "bin" / "python"
+            cmd = [str(venv_python) if venv_python.exists() else sys.executable, "-m", "pytest", "-q"]
+            res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=600)
             test_results = {
                 "executed": True,
                 "exit_code": res.returncode,
@@ -138,7 +139,18 @@ def run_supervisor_review(
     if preflight_result and preflight_result.get("available"):
         known_regressions = preflight_result.get("known_regressions", [])
 
-    verdict = "APPROVED" if repo_snapshot["git"].get("available") or repo_snapshot["current_files"] else "BLOCKED"
+    verdict, rationale = "UNVERIFIED", "No test result supports an approval; run again with --run-tests."
+    if not (repo_snapshot["git"].get("available") or repo_snapshot["current_files"]):
+        verdict, rationale = "BLOCKED", "No Git repository or known project file was found."
+    elif session_audit and session_audit.get("status") != "OPEN" and not session_audit.get("validation_passed"):
+        verdict, rationale = "BLOCKED", "The audited session did not pass validation."
+    elif test_results.get("executed"):
+        if test_results["exit_code"] == 0:
+            verdict, rationale = "APPROVED", "The project's pytest suite passed."
+        else:
+            verdict, rationale = "BLOCKED", f"The project's pytest suite failed (exit {test_results['exit_code']})."
+    elif test_results.get("error"):
+        rationale = f"The test suite could not finish: {test_results['error']}"
 
     review_report = {
         "workflow": "supervisor_independent_review",
@@ -161,7 +173,7 @@ def run_supervisor_review(
         },
         "session_audit": session_audit,
         "verdict": verdict,
-        "verdict_rationale": "Independent evidence gathered; Git and local code inspected without executing retrieved text.",
+        "verdict_rationale": rationale,
         "precedence_applied": "Current Git/code/runtime/tests > validated current evidence > ProjectBrain historical context",
         "duration_ms": round((time.perf_counter() - started) * 1000, 1),
     }
@@ -178,7 +190,7 @@ def main():
     parser.add_argument("--config", type=Path, default=resolve_default_config())
     parser.add_argument("--store", type=Path, default=resolve_default_store())
     parser.add_argument("--session-id", type=str, default=None, help="Optional session ID to audit")
-    parser.add_argument("--run-tests", action="store_true", default=False)
+    parser.add_argument("--run-tests", action="store_true", default=False, help="Run the project pytest suite; required for APPROVED")
     args = parser.parse_args()
 
     cache = args.config.resolve().parent / ".data" / "hf"
@@ -197,7 +209,7 @@ def main():
         print(json.dumps(report, ensure_ascii=False, indent=2))
         sys.exit(0)
     except Exception as exc:
-        emit_warning(f"Supervisor review error ({type(exc).__name__}: {exc}). Fail-open acionado.")
+        emit_warning(f"Supervisor review error ({type(exc).__name__}: {exc}). Fail-open mode engaged.")
         fail_report = {
             "workflow": "supervisor_independent_review",
             "project": args.project,

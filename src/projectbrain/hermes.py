@@ -144,7 +144,7 @@ def main():
         print(json.dumps(packet, ensure_ascii=False, indent=2))
         sys.exit(0)
     except Exception as exc:
-        emit_warning(f"projectbrain-hermes unavailable ({type(exc).__name__}: {exc}). Fail-open acionado.")
+        emit_warning(f"projectbrain-hermes unavailable ({type(exc).__name__}: {exc}). Fail-open mode engaged.")
         fail_packet = {
             "schema_version": 1,
             "project": args.project,

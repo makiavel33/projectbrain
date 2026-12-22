@@ -20,12 +20,58 @@ import yaml
 
 LOG = logging.getLogger(__name__)
 EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+EMBED_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
 RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"
+RERANK_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
 INDEX_SCHEMA_VERSION = 3
 ALLOWED = {".md", ".markdown", ".txt", ".rst", ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".sh", ".yaml", ".yml", ".toml", ".json", ".sql"}
 DENY_DIR = {".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "build", "dist", "target", "__pycache__", ".next", ".cache", "coverage", ".pytest_cache", "secrets", "credentials", "captures", "private"}
 DENY_NAME = re.compile(r"(^\.env($|\.)|(^|[._-])(secrets?|tokens?|credentials?|passwords?|passwd|private[._-]?keys?|api[._-]?keys?)([._-]|$)|\.(pem|key|p12|pfx|crt|pcap|pcapng|mp4|mov|avi|mkv|zip|tar|gz|db|sqlite|png|jpg|jpeg|gif|webp|pdf)$)", re.I)
 SENSITIVE = re.compile(r"(?i)(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|aws[_-]?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key)|secret|password|passwd)\s*[:=]\s*['\"]?[^\s'\"]{8,}|\b(?:ghp|github_pat|sk|hf)_[A-Za-z0-9_-]{20,}\b|(?-i:\bsk-(?:proj|ant|svcacct|or)-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{32,}|\bgh[opsur]_[A-Za-z0-9]{20,}|\bAIza[0-9A-Za-z_-]{35}|\bxox[abeoprs]-[A-Za-z0-9-]{16,})|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b)")
+
+CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp"}
+_SECRET_WORD = r"(?:secrets?|tokens?|credentials?|passwords?|passwd|private[._-]?keys?|api[._-]?keys?)"
+_ONLY_SECRET_WORD = re.compile(rf"{_SECRET_WORD}(?:[._-](?:prod|production|dev|staging|local|test))?", re.I)
+# Unquoted values that only point at a secret held elsewhere.
+_PLACEHOLDER_VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\{\{[^}\n]*\}\}|<[A-Za-z_][\w -]*>")
+_CODE_REFERENCE = re.compile(r"(?:await\s+)?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*[(\[]|(?:os|process|self|this|settings|config|cfg|args|env)\.[A-Za-z_]")
+_ASSIGNED_VALUE = re.compile(r"[:=]\s*(['\"]?)")
+
+
+def contains_secret(text: str, suffix: str = "") -> bool:
+    """True when text holds a literal secret, not just code that reads one.
+
+    `password = os.environ["DB_PASSWORD"]` in a source file and
+    `password: ${DB_PASSWORD}` anywhere are references. Quoted values, known key
+    formats and private keys always count.
+    """
+    for match in SENSITIVE.finditer(text):
+        found = match.group()
+        assigned = _ASSIGNED_VALUE.search(found)
+        if not assigned or found.startswith("-----") or re.match(r"(?i)bearer\s", found):
+            return True
+        start = match.start() + assigned.end()
+        value = text[start:start + 300]
+        if _PLACEHOLDER_VALUE.match(value) and SENSITIVE.search(found[assigned.end():]) is None:
+            continue
+        if not assigned.group(1) and suffix.lower() in CODE_SUFFIXES and _CODE_REFERENCE.match(value):
+            # The rest of the line may still carry a literal, e.g. getenv("X", "literal").
+            line = value.split("\n", 1)[0]
+            if not re.search(r"""(?i)(?:get|getenv)\([^)]*,\s*['"][^'"]{8,}['"]""", line):
+                continue
+        return True
+    return False
+
+
+def is_denied_name(name: str) -> bool:
+    """Deny secret-like names, but keep code that merely handles secrets (token_utils.py)."""
+    if not DENY_NAME.search(name):
+        return False
+    path = Path(name)
+    if path.suffix.lower() not in CODE_SUFFIXES or name.startswith("."):
+        return True
+    return _ONLY_SECRET_WORD.fullmatch(path.stem) is not None
+
 
 # Words that carry no topic; ignored when a question is relaxed to "any term".
 LEXICAL_STOPWORDS = frozenset(
@@ -42,13 +88,15 @@ def checkpoints_base(store_path: Path) -> Path:
     return (store_path.parent if store_path.name == "qdrant" else store_path) / "checkpoints"
 
 
-def load_config(path: Path, *, only: str | None = None) -> dict:
+def load_config(path: Path, *, only: str | None = None, skip_invalid: bool = False) -> dict:
     """Load and strictly validate projects.yaml.
 
     With ``only``, read-only callers get just that project: the other entries are
     left out of the result and are not path-validated, so one stale path elsewhere
     cannot break them. The requested project is validated exactly as in strict mode.
-    Sync/ingest paths must keep calling this without ``only``.
+    With ``skip_invalid``, broken projects are left out and explained under
+    ``invalid_projects``, so the healthy ones keep working.
+    Sync/ingest paths must keep calling this without either option.
     """
     data = yaml.safe_load(path.read_text()) or {}
     if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
@@ -57,6 +105,16 @@ def load_config(path: Path, *, only: str | None = None) -> dict:
         if only not in data["projects"]:
             raise ValueError(f"Project '{only}' is not configured in projects.yaml")
         data["projects"] = {only: data["projects"][only]}
+    if skip_invalid:
+        valid, invalid = {}, {}
+        for name in data["projects"]:
+            try:
+                valid[name] = load_config(path, only=name)["projects"][name]
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                invalid[str(name)] = f"{type(exc).__name__}: {exc}"
+                LOG.warning("Project %s ignored: %s", name, exc)
+        data["projects"], data["invalid_projects"] = valid, invalid
+        return data
     for name, cfg in data["projects"].items():
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or not isinstance(cfg, dict) or not cfg.get("root"):
             raise ValueError(f"Invalid project: {name}")
@@ -68,8 +126,11 @@ def load_config(path: Path, *, only: str | None = None) -> dict:
             raise ValueError(f"Root is not a directory: {root}")
         cfg["root"] = root
         integration_queries = cfg.get("integration_queries", {})
-        if not isinstance(integration_queries, dict) or any(key not in {"project_state", "decisions", "architecture", "validated_checkpoints"} or not isinstance(value, str) or not value.strip() for key, value in integration_queries.items()):
+        if not isinstance(integration_queries, dict) or any(key not in {"project_state", "decisions", "architecture", "validated_checkpoints", "known_regressions"} or not isinstance(value, str) or not value.strip() for key, value in integration_queries.items()):
             raise ValueError(f"Invalid integration_queries: {name}")
+        test_commands = cfg.get("test_commands", [])
+        if not isinstance(test_commands, list) or any(not isinstance(item, str) or not item.strip() for item in test_commands):
+            raise ValueError(f"Invalid test_commands: {name}")
         sources = cfg.get("sources")
         if sources is not None:
             if not isinstance(sources, list) or not sources:
@@ -79,7 +140,7 @@ def load_config(path: Path, *, only: str | None = None) -> dict:
                 if not isinstance(item, dict) or not re.fullmatch(r"[a-zA-Z0-9_-]+", str(item.get("name", ""))):
                     raise ValueError(f"Source has no safe name: {name}")
                 if item["name"] in labels:
-                    raise ValueError(f"Fonte duplicada: {item['name']}")
+                    raise ValueError(f"Duplicate source: {item['name']}")
                 labels.add(item["name"])
                 original_source = Path(item["path"]).expanduser()
                 if original_source.is_symlink():
@@ -104,13 +165,16 @@ def candidates(root: Path, include: list[str] | None = None):
 
     def safe_file(path):
         name = path.name
-        if name.startswith(".") or name in {"id_rsa", "id_ed25519", "id_ecdsa"} or path.is_symlink() or path.suffix.lower() not in ALLOWED or DENY_NAME.search(name) or not wanted(path):
+        if name.startswith(".") or name in {"id_rsa", "id_ed25519", "id_ecdsa"} or path.is_symlink() or path.suffix.lower() not in ALLOWED or not wanted(path):
+            return
+        if is_denied_name(name):
+            LOG.warning("Skipped for its secret-like name: %s", path)
             return
         try:
             if path.stat().st_size > 2_000_000:
                 return
             raw = path.read_bytes()
-            if b"\0" in raw or SENSITIVE.search(raw.decode("utf-8")):
+            if b"\0" in raw or contains_secret(raw.decode("utf-8"), path.suffix):
                 LOG.warning("Skipped for sensitive content: %s", path)
                 return
             yield path, raw.decode("utf-8")
@@ -196,120 +260,22 @@ class Models:
         from sentence_transformers import CrossEncoder, SentenceTransformer
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         try:
-            self.embedder = SentenceTransformer(EMBED_MODEL, device=self.device, trust_remote_code=True)
-            self.reranker = CrossEncoder(RERANK_MODEL, device=self.device, trust_remote_code=True)
+            self.embedder = SentenceTransformer(EMBED_MODEL, device=self.device, revision=EMBED_REVISION)
+            self.reranker = CrossEncoder(RERANK_MODEL, device=self.device, revision=RERANK_REVISION)
         except RuntimeError as exc:
             if self.device != "cuda" or "out of memory" not in str(exc).lower():
                 raise
             LOG.warning("CUDA out of memory; switching to CPU")
             torch.cuda.empty_cache()
             self.device = "cpu"
-            self.embedder = SentenceTransformer(EMBED_MODEL, device="cpu", trust_remote_code=True)
-            self.reranker = CrossEncoder(RERANK_MODEL, device="cpu", trust_remote_code=True)
+            self.embedder = SentenceTransformer(EMBED_MODEL, device="cpu", revision=EMBED_REVISION)
+            self.reranker = CrossEncoder(RERANK_MODEL, device="cpu", revision=RERANK_REVISION)
 
     def encode(self, texts):
         return self.embedder.encode(texts, normalize_embeddings=True, batch_size=16, show_progress_bar=False).tolist()
 
     def rerank(self, query, texts):
         return self.reranker.predict([(query, t) for t in texts]).tolist()
-
-
-class DashScopeModels:
-    """Alibaba Model Studio / DashScope embedding and rerank models.
-    
-    Uses environment variables:
-    - DASHSCOPE_API_KEY: Required for authentication
-    - DASHSCOPE_EMBED_MODEL: Embedding model (default: "text-embedding-v3")
-    - DASHSCOPE_RERANK_MODEL: Rerank model (default: "gte-rerank")
-    - DASHSCOPE_BASE_URL: API base URL (default: "https://dashscope.aliyuncs.com/api/v1")
-    """
-    min_score = 4.0
-    
-    def __init__(self, device=None):
-        import os
-        self.device = device or "cpu"  # DashScope is cloud-based, device not used
-        self.api_key = os.environ.get("DASHSCOPE_API_KEY")
-        self.embed_model = os.environ.get("DASHSCOPE_EMBED_MODEL", "text-embedding-v3")
-        self.rerank_model = os.environ.get("DASHSCOPE_RERANK_MODEL", "gte-rerank")
-        self.base_url = os.environ.get("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/api/v1")
-        
-        if not self.api_key:
-            raise ValueError("DASHSCOPE_API_KEY environment variable is required for DashScope models")
-        
-        import requests
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        })
-
-    def encode(self, texts: List[str]) -> List[List[float]]:
-        """Encode texts using DashScope text-embedding-v3."""
-        import json
-        import time
-        
-        embeddings = []
-        batch_size = 10  # DashScope batch limit
-        
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i:i + batch_size]
-            payload = {
-                "model": self.embed_model,
-                "input": {"texts": batch},
-                "parameters": {"dimension": 1024, "text_type": "document"}
-            }
-            
-            resp = self.session.post(f"{self.base_url}/embeddings", json=payload, timeout=60)
-            if resp.status_code != 200:
-                raise RuntimeError(f"DashScope embedding failed: {resp.status_code} {resp.text}")
-            
-            data = resp.json()
-            for item in data.get("output", {}).get("embeddings", []):
-                embeddings.append(item["embedding"])
-            
-            # Rate limiting
-            if i + batch_size < len(texts):
-                time.sleep(0.1)
-        
-        return embeddings
-
-    def rerank(self, query: str, texts: List[str]) -> List[float]:
-        """Rerank texts using DashScope gte-rerank."""
-        import json
-        
-        payload = {
-            "model": self.rerank_model,
-            "input": {
-                "query": query,
-                "documents": texts
-            },
-            "parameters": {"top_n": len(texts), "return_documents": False}
-        }
-        
-        resp = self.session.post(f"{self.base_url}/rerank", json=payload, timeout=60)
-        if resp.status_code != 200:
-            raise RuntimeError(f"DashScope rerank failed: {resp.status_code} {resp.text}")
-        
-        data = resp.json()
-        results = data.get("output", {}).get("results", [])
-        # Sort by index to maintain original order
-        results.sort(key=lambda x: x["index"])
-        return [r["relevance_score"] for r in results]
-
-
-def get_models(provider: str = "local", device=None):
-    """Factory function to get models based on provider.
-    
-    Args:
-        provider: "local" (sentence-transformers) or "dashscope" (Alibaba Model Studio)
-        device: Device for local models (cuda/cpu)
-    
-    Returns:
-        Models instance with encode() and rerank() methods
-    """
-    if provider == "dashscope":
-        return DashScopeModels(device)
-    return Models(device)
 
 
 class LexicalIndex:
@@ -361,6 +327,13 @@ class LexicalIndex:
         conn.commit()
         conn.close()
     
+    def has_project(self, project: str) -> bool:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return conn.execute("SELECT 1 FROM lexical_index WHERE project = ? LIMIT 1", (project,)).fetchone() is not None
+        finally:
+            conn.close()
+
     def replace_source(self, project: str, source: str, rows: List[tuple]):
         """Swap every chunk of one source in a single transaction.
 

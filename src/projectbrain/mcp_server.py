@@ -232,7 +232,7 @@ class ProjectBrainMCPBridge:
         start_mono = time.perf_counter()
         if name == "projectbrain_list_projects":
             try:
-                config = load_config(self.config_path)
+                config = load_config(self.config_path, skip_invalid=True)
                 projects = []
                 for candidate in sorted(set(config["projects"]) & ALLOWED_PROJECTS):
                     enabled, _ = self._check_gate(candidate)
@@ -248,6 +248,9 @@ class ProjectBrainMCPBridge:
                         ],
                     })
                 result = {"available": bool(projects), "read_only": False, "projects": projects}
+                broken = {name: redact_secrets(why) for name, why in config["invalid_projects"].items() if name in ALLOWED_PROJECTS}
+                if broken:
+                    result["invalid_projects"] = broken
                 audit_log(name, "*", "", [], (time.perf_counter() - start_mono) * 1000, len(projects), False, bool(projects))
                 return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}], "isError": False}
             except Exception as exc:
@@ -388,7 +391,7 @@ class ProjectBrainMCPBridge:
 
     def _tool_status(self, project: str) -> dict:
         """projectbrain_status implementation."""
-        cfg = load_config(self.config_path)
+        load_config(self.config_path, only=project)
         sm = SessionManager(config_path=self.config_path, store_path=self.store_path)
         from .session import get_sessions_dir
         s_dir = get_sessions_dir(self.store_path) / project
@@ -559,8 +562,12 @@ class ProjectBrainMCPBridge:
             if len(formatted_results) >= safe_limit:
                 break
 
+        indexed = bool(formatted_results) or brain.lexical.has_project(project)
+        reason = None if indexed else f"Project '{project}' is not indexed yet; run: projectbrain ingest {project} --lexical"
         return {
             "available": True,
+            "indexed": indexed,
+            "reason": reason,
             "project": project,
             "query": redact_secrets(query),
             "result_count": len(formatted_results),

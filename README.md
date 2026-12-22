@@ -1,6 +1,6 @@
 # ProjectBrain
 
-Local-first RAG for software repositories. It indexes documentation and code and hands AI assistants cited context over MCP.
+Local RAG for software repositories. It indexes documentation and code and hands AI assistants cited context over MCP.
 
 ## Features
 
@@ -10,26 +10,31 @@ Local-first RAG for software repositories. It indexes documentation and code and
 - Citations in the `project:path#Lline` format
 - Evidence classes, authority ranking and checkpoints of past work
 - Secret filter for files and snippets (not infallible: review folders before indexing)
-- Project allowlist and kill switch for the agent gateway and MCP server (the plain `projectbrain` CLI does not enforce them)
-
-The optional DashScope model class in `core.py` sends text to a cloud service; the default models run locally.
+- Kill switch for every entry point, and a project allowlist for the agent gateway and MCP server
+- Runs entirely on your machine; the only download is the optional models
 
 ## Install
 
-Linux, Python 3.10 to 3.13. The models (about 1.2 GB each) are downloaded on the first indexing run.
+Linux, Python 3.10 to 3.13.
 
 ```bash
 git clone https://github.com/makiavel33/projectbrain.git && cd projectbrain
 python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'
+.venv/bin/pip install -e .
 cp projects.example.yaml projects.yaml
 ```
 
-Point `projects.yaml` at your project folders. Each project name must be in the allowlist:
+Point `projects.yaml` at your project folders, then build the keyword index. This needs no models and is all the MCP server uses:
 
 ```bash
-export PROJECTBRAIN_ENABLED=1
-export PROJECTBRAIN_ALLOWED_PROJECTS=demo_app
+.venv/bin/projectbrain ingest demo_app --lexical
+.venv/bin/projectbrain search demo_app "configuration" --lexical
+```
+
+For semantic search, install the models' dependencies. The first run downloads about 2.4 GB:
+
+```bash
+.venv/bin/pip install -e '.[semantic]'
 .venv/bin/projectbrain ingest demo_app
 .venv/bin/projectbrain search demo_app "how does the configuration work?"
 ```
@@ -45,13 +50,27 @@ claude mcp add --scope user projectbrain -e PROJECTBRAIN_ENABLED=1 -e PROJECTBRA
 ## Tests
 
 ```bash
+.venv/bin/pip install -e '.[test]'
 .venv/bin/pytest -q
 ```
 
 The suite uses fake models by default. Set `PROJECTBRAIN_REAL_MODELS=1` to use the real ones.
 
+## Verified claims
+
+A claim is `VERIFIED` only when it is linked to a passing run of a recognized test runner (pytest, cargo test, go test, npm test and similar). Add your own test scripts per project:
+
+```yaml
+projects:
+  demo_app:
+    root: ~/code/demo-app
+    test_commands: ["python tools/check.py"]
+```
+
+`projectbrain-supervisor <project> <task> --run-tests` runs the project's pytest suite, which executes its code. It returns `APPROVED` only if the suite passes, `BLOCKED` if it fails, and `UNVERIFIED` if it was not run.
+
 ## Known limitations
 
-- The secret filter skips whole files, so some safe files may be left out of the index.
-- A "verified" claim only means the linked command exited with code 0.
-- A missing project folder can make status and preflight fail for other projects.
+- The secret filter skips the whole file when it finds something that looks like a literal secret.
+- `VERIFIED` means the linked tests passed, not that they prove the statement.
+- `.gitignore` is not read; use `include` patterns or the built-in exclusions.

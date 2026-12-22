@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 from .agent import ALLOWED_PROJECTS, execute_sync, is_gate_open
-from .core import Brain, Models, get_models, candidates, load_config
+from .core import Brain, Models, candidates, load_config
 
 
 def source_fingerprint(config: dict, config_path: Path, projects: list[str]) -> str:
@@ -33,7 +33,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m projectbrain.sync_all")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True)
-    parser.add_argument("--provider", type=str, default="local", choices=["local", "dashscope"], help="Embedding/rerank provider: local (sentence-transformers) or dashscope (Alibaba Model Studio)")
     args = parser.parse_args()
 
     config_path = args.config.expanduser().resolve(strict=True)
@@ -119,7 +118,7 @@ def main() -> None:
                     print(json.dumps({"projects": enabled_projects, "skipped": True, "reason": "existing index matches current sources"}, ensure_ascii=False))
                     return
 
-            brain.models = get_models(args.provider)
+            brain.models = Models()
             for project in enabled_projects:
                 result = execute_sync(brain, project, store_path, enforce_gate=True)
                 results[project] = {
@@ -135,7 +134,7 @@ def main() -> None:
         finally:
             brain.client.close()
 
-        print(json.dumps({"projects": results, "failures": failures, "provider": args.provider}, ensure_ascii=False))
+        print(json.dumps({"projects": results, "failures": failures}, ensure_ascii=False))
         if failures:
             raise SystemExit(1)
 

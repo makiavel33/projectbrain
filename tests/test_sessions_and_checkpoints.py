@@ -55,6 +55,7 @@ def test_env(tmp_path):
         "projects": {
             "demo_app": {
                 "root": str(ws_root),
+                "test_commands": [f"{sys.executable} -c", "python3 -c"],
                 "integration_queries": {
                     "project_state": "qual a versao",
                     "architecture": "como funciona o schema 14",
@@ -182,7 +183,7 @@ def test_scenario_c_stale_file_rejected(test_env, monkeypatch):
     finished = sm.finish_session(sess_id, validate=True)
     assert finished["status"] == STATUS_COMPLETED_UNVALIDATED
     assert finished["checkpoint_id"] is None
-    assert any("hash alterado" in d.lower() for d in finished["validation_report"]["checks"]["details"])
+    assert any("changed hash" in d.lower() for d in finished["validation_report"]["checks"]["details"])
 
 
 def test_scenario_d_secret_path_rejected(test_env, monkeypatch):
