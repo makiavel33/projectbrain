@@ -1094,7 +1094,7 @@ class SessionManager:
         # Check gate but don't load models
         open_gate, reason = is_gate_open(project, self.store_path)
         if not open_gate:
-            LOG.info(f"Gate fechado ({reason}); checkpoint indexing deferred.")
+            LOG.info(f"Gate closed ({reason}); checkpoint indexing deferred.")
             return False
 
         c_dir = self._checkpoint_dir(project)

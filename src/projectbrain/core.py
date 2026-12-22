@@ -73,7 +73,7 @@ def is_denied_name(name: str) -> bool:
     return _ONLY_SECRET_WORD.fullmatch(path.stem) is not None
 
 
-# Words that carry no topic; ignored when a question is relaxed to "any term".
+# English and Portuguese words that carry no topic (search supports both); ignored when a question is relaxed to "any term".
 LEXICAL_STOPWORDS = frozenset(
     "a o as os e é ou um uma uns umas de do da dos das em no na nos nas por para pra com sem sobre que qual quais "
     "como quando onde quem foi foram ser são está estão tem ao aos à às se seu sua este esta esse essa isso "

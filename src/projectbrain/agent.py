@@ -740,7 +740,7 @@ def main() -> None:
     if args.command == "status":
         killed, kill_reason = check_kill_switch(args.store)
         if killed:
-            emit_warning(f"Status bloqueado por kill switch: {kill_reason}")
+            emit_warning(f"Status blocked by kill switch: {kill_reason}")
             status_data = {"available": False, "project": args.project, "reason": kill_reason}
             print(json.dumps(status_data, ensure_ascii=False, indent=2))
             sys.exit(0)
@@ -779,7 +779,7 @@ def main() -> None:
         # Check gate
         killed, kill_reason = check_kill_switch(args.store)
         if killed:
-            emit_warning(f"Writeback bloqueado por kill switch: {kill_reason}")
+            emit_warning(f"Writeback blocked by kill switch: {kill_reason}")
             print(json.dumps({"available": False, "project": args.project, "reason": kill_reason}, ensure_ascii=False, indent=2))
             sys.exit(0)
 

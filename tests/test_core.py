@@ -59,6 +59,7 @@ def test_version_definition_is_reserved_as_candidate(tmp_path):
     brain = Brain({'projects': {'a': {'root': root}}}, models, tmp_path / 'db')
     brain.ingest('a')
     models.rerank = lambda query, texts: [5.0] * len(texts)
+    # Portuguese queries are supported on purpose.
     hits = brain.search('a', 'Qual versão atual do código CLI?', limit=5, candidates_count=1)
     assert any('VERSION = "0.2.0"' in hit['text'] for hit in hits)
 

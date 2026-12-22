@@ -57,19 +57,19 @@ def test_env(tmp_path):
                 "root": str(ws_root),
                 "test_commands": [f"{sys.executable} -c", "python3 -c"],
                 "integration_queries": {
-                    "project_state": "qual a versao",
-                    "architecture": "como funciona o schema 14",
-                    "decisions": "quais decisoes",
-                    "validated_checkpoints": "quais testes passaram",
+                    "project_state": "which version",
+                    "architecture": "how schema 14 works",
+                    "decisions": "which decisions",
+                    "validated_checkpoints": "which tests passed",
                 },
             },
             "demo_lab": {
                 "root": str(arl_root),
                 "integration_queries": {
-                    "project_state": "qual a versao",
-                    "architecture": "como funciona",
-                    "decisions": "quais decisoes",
-                    "validated_checkpoints": "quais testes",
+                    "project_state": "which version",
+                    "architecture": "how it works",
+                    "decisions": "which decisions",
+                    "validated_checkpoints": "which tests",
                 },
             },
         }

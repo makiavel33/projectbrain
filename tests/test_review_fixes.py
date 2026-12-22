@@ -28,9 +28,9 @@ def env(tmp_path, monkeypatch):
     root, other = tmp_path / "ws", tmp_path / "demo_video"
     root.mkdir()
     other.mkdir()
-    (root / "storage.md").write_text("# Storage\nA versao ativa do storage usa schema 17\n")
-    (root / "parser.md").write_text("# Parser\nParserChain processa a raid\n")
-    (other / "ep.md").write_text("# Episodio\nroteiro storage\n")
+    (root / "storage.md").write_text("# Storage\nThe active storage version uses schema 17\n")
+    (root / "parser.md").write_text("# Parser\nParserChain processes the raid\n")
+    (other / "ep.md").write_text("# Episode\nstorage script\n")
     store = tmp_path / "data" / "qdrant"
     checkpoints = tmp_path / "data" / "checkpoints" / "demo_app"
     checkpoints.mkdir(parents=True)
@@ -61,7 +61,7 @@ def call(bridge, name, **arguments):
 
 
 def finish_checkpoint(sm, project, word, supersedes=None):
-    session_id = sm.start_session(project, f"tarefa {word}")["session_id"]
+    session_id = sm.start_session(project, f"task {word}")["session_id"]
     evidence = sm.run_trusted_test(session_id, [sys.executable, "-c", "print(1)"])
     sm.add_structured_claim(session_id, f"fato {word}", evidence_refs=[evidence["evidence_id"]])
     return sm.finish_session(session_id, supersedes_id=supersedes)["checkpoint_id"]
@@ -148,7 +148,7 @@ def test_origin_allowlist_can_be_extended(monkeypatch):
 
 # --- Lexical retrieval ----------------------------------------------------
 
-@pytest.mark.parametrize("query", ["Qual é a versão ativa do storage?", 'diga "storage', "sto\0 storage", "storage"])
+@pytest.mark.parametrize("query", ["What is the active storage version?", 'say "storage', "sto\0 storage", "storage"])
 def test_natural_and_malformed_queries_find_the_source(env, query):
     hits = env.brain.search("demo_app", query)
     assert hits[0]["source"] == "src/storage.md"
@@ -173,7 +173,7 @@ def test_current_evidence_outranks_historical_copy(env):
 
 
 def test_same_line_chunks_are_not_merged(env):
-    (env.root / "long.md").write_text("zebra " + "x" * 1300 + " zebra fim")
+    (env.root / "long.md").write_text("zebra " + "x" * 1300 + " zebra end")
     env.brain.ingest("demo_app")
     assert len(env.brain.search("demo_app", "zebra")) == 2
 
@@ -185,14 +185,14 @@ def test_emptied_file_leaves_lexical_index(env):
 
 
 def test_interrupted_file_write_is_retried(env, monkeypatch):
-    (env.root / "storage.md").write_text("conteudo girafa novo")
+    (env.root / "storage.md").write_text("new giraffe content")
     good = env.brain.lexical.replace_source
     row = ("demo_app", "src/storage.md", "parcial") + ("",) * 11
     with pytest.raises(sqlite3.Error):
         good("demo_app", "src/storage.md", [row, ("curta",)])
     assert env.brain.search("demo_app", "schema")  # previous content rolled back intact
     env.brain.ingest("demo_app")
-    assert env.brain.search("demo_app", "girafa")
+    assert env.brain.search("demo_app", "giraffe")
 
 
 def test_rebuild_preserves_other_projects(env):
@@ -231,12 +231,12 @@ def test_agent_checkpoint_survives_index_failure(env, monkeypatch):
 
 
 def test_superseded_checkpoint_loses_validated_status(env):
-    first = finish_checkpoint(env.sm, "demo_app", "girafa")
-    assert env.brain.search("demo_app", "girafa", current_only=True)
+    first = finish_checkpoint(env.sm, "demo_app", "giraffe")
+    assert env.brain.search("demo_app", "giraffe", current_only=True)
     finish_checkpoint(env.sm, "demo_app", "leopardo", first)
-    assert not env.brain.search("demo_app", "girafa", current_only=True)
+    assert not env.brain.search("demo_app", "giraffe", current_only=True)
     env.brain.ingest("demo_app")
-    assert {hit["evidence_class"] for hit in env.brain.search("demo_app", "girafa")} == {"superseded"}
+    assert {hit["evidence_class"] for hit in env.brain.search("demo_app", "giraffe")} == {"superseded"}
 
 
 def test_checkpoint_and_session_ids_cannot_be_paths(env):
@@ -262,8 +262,8 @@ def test_search_flags_file_changed_since_sync(env):
 
 
 def test_history_matches_words_in_any_order(env):
-    finish_checkpoint(env.sm, "demo_app", "girafa")
-    assert call(env.bridge, "projectbrain_history", project="demo_app", query="girafa tarefa")["matched_count"] == 1
+    finish_checkpoint(env.sm, "demo_app", "giraffe")
+    assert call(env.bridge, "projectbrain_history", project="demo_app", query="giraffe task")["matched_count"] == 1
 
 
 # --- Secrets --------------------------------------------------------------
@@ -274,7 +274,7 @@ FAKE = "a1B2" * 10
 @pytest.mark.parametrize("text", [f"sk-proj-{FAKE}", f"sk-ant-api03-{FAKE}", f"sk-{FAKE}", f"gho_{FAKE}", "AIza" + FAKE[:35], "xoxb-123456789012-abcdefgh"])
 def test_provider_tokens_are_excluded_and_redacted(text):
     assert SENSITIVE.search(text)
-    assert text not in redact_secrets(f"valor {text} fim")
+    assert text not in redact_secrets(f"value {text} end")
 
 
 def test_css_like_names_are_not_tokens():
@@ -282,10 +282,10 @@ def test_css_like_names_are_not_tokens():
 
 
 def test_preflight_context_is_redacted(env):
-    (env.root / "cfg.md").write_text('config girafa {"api_key": "abcd1234efgh5678"} export MY_TOKEN=abcdef123456\n')
+    (env.root / "cfg.md").write_text('config giraffe {"api_key": "abcd1234efgh5678"} export MY_TOKEN=abcdef123456\n')
     env.brain.ingest("demo_app")
-    text = env.bridge.execute_tool("projectbrain_preflight", {"project": "demo_app", "task": "girafa"})["content"][0]["text"]
-    assert "girafa" in text and "abcd1234efgh5678" not in text and "abcdef123456" not in text
+    text = env.bridge.execute_tool("projectbrain_preflight", {"project": "demo_app", "task": "giraffe"})["content"][0]["text"]
+    assert "giraffe" in text and "abcd1234efgh5678" not in text and "abcdef123456" not in text
 
 
 # --- Timer ----------------------------------------------------------------
@@ -302,7 +302,7 @@ def test_sync_loads_models_only_when_sources_change(env, monkeypatch, capsys):
     sync_all.main()
     sync_all.main()
     assert loaded == ["local"]
-    (env.root / "storage.md").write_text("mudou girafa")
+    (env.root / "storage.md").write_text("giraffe changed")
     sync_all.main()
     assert loaded == ["local", "local"]
     (env.tmp / "data" / "sync-all-fingerprint.json").unlink()
@@ -330,7 +330,7 @@ def stale_config(tmp_path, monkeypatch):
     monkeypatch.delenv("PROJECTBRAIN_KILL_SWITCH", raising=False)
     good, missing = tmp_path / "ws", tmp_path / "moved_away"
     good.mkdir()
-    (good / "storage.md").write_text("# Storage\nA versao ativa do storage usa schema 17\n")
+    (good / "storage.md").write_text("# Storage\nThe active storage version uses schema 17\n")
     config = tmp_path / "projects.yaml"
     config.write_text(yaml.safe_dump({"projects": {
         "demo_app": {"root": str(good)},

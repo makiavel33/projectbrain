@@ -6,6 +6,7 @@ Local RAG for software repositories. It indexes documentation and code and hands
 
 - Semantic search (Qdrant + Qwen3 Embedding 0.6B) with the Qwen3 Reranker 0.6B
 - Keyword search (SQLite FTS5 / BM25), which needs no GPU or models at query time; the MCP server uses it
+- Search tuned for questions in English and Portuguese
 - Incremental indexing by SHA-256 hash
 - Citations in the `project:path#Lline` format
 - Evidence classes, authority ranking and checkpoints of past work
