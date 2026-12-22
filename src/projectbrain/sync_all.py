@@ -27,7 +27,7 @@ def source_fingerprint(config: dict, config_path: Path, projects: list[str]) -> 
         for source in sources:
             items = [
                 (str(path), hashlib.sha256(text.encode()).hexdigest())
-                for path, text in candidates(source["path"], source.get("include"))
+                for path, text in candidates(source["path"], source.get("include"), entry.get("respect_gitignore", False))
             ]
             for path, content_hash in sorted(items):
                 digest.update(f"{project}\0{path}\0{content_hash}\n".encode())
@@ -95,7 +95,7 @@ def main() -> None:
                     expected = {}
                     for source in sources:
                         base = Path(source["path"])
-                        for path, text in candidates(source["path"], source.get("include")):
+                        for path, text in candidates(source["path"], source.get("include"), entry.get("respect_gitignore", False)):
                             relative = path.relative_to(base).as_posix() if base.is_dir() else path.name
                             name = f"{source.get('name', '')}/{relative}" if source.get("name") else relative
                             expected[name] = (hashlib.sha256(text.encode()).hexdigest(), str(path))

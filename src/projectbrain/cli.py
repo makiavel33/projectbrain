@@ -4,18 +4,26 @@ import logging
 import os
 from pathlib import Path
 
-from .agent import check_kill_switch
-from .core import Brain, Models, load_config
+# The agent gateway forces offline mode on import; the CLI may download models once.
+_OFFLINE = {key: os.environ.get(key) for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+from .agent import check_kill_switch  # noqa: E402
+for _key, _value in _OFFLINE.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+from .core import Brain, Models, load_config  # noqa: E402
+from .setup_project import USER_CONFIG, USER_STORE, initialize  # noqa: E402
 
 
 def main():
     parser = argparse.ArgumentParser(prog="projectbrain")
-    default_config = os.environ.get("PROJECTBRAIN_CONFIG") or ("projects.yaml" if Path("projects.yaml").exists() else "~/.config/projectbrain/projects.yaml")
-    parser.add_argument("--config", type=Path, default=Path(default_config).expanduser())
-    parser.add_argument("--store", type=Path, default=Path(os.environ.get("PROJECTBRAIN_STORE", ".data/qdrant")).expanduser())
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--store", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
+    setup = sub.add_parser("init", help="Add a repository, index it and show how to connect it")
+    setup.add_argument("path", nargs="?", type=Path, default=Path("."))
+    setup.add_argument("--name", help="Project name; the folder name by default")
     for name in ("ingest", "search", "context", "status"):
         p = sub.add_parser(name)
         p.add_argument("project")
@@ -30,6 +38,12 @@ def main():
         if name == "search":
             p.add_argument("--limit", type=int, default=5)
     args = parser.parse_args()
+    # `init` never picks up a projects.yaml that happens to be in the repository.
+    local = args.command != "init" and Path("projects.yaml").exists()
+    chosen = args.config or os.environ.get("PROJECTBRAIN_CONFIG")
+    args.config = Path(chosen or ("projects.yaml" if local else USER_CONFIG)).expanduser()
+    shared = args.config.absolute() == USER_CONFIG.expanduser().absolute()
+    args.store = Path(args.store or os.environ.get("PROJECTBRAIN_STORE") or (USER_STORE if shared else args.config.parent / ".data/qdrant")).expanduser()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s")
     try:
         local_cache = args.config.resolve().parent / ".data" / "hf"
@@ -39,6 +53,9 @@ def main():
             killed, reason = check_kill_switch(args.store)
             if killed:
                 raise RuntimeError(reason)
+        if args.command == "init":
+            print(initialize(args.path, args.name, args.config, args.store))
+            return
         semantic = getattr(args, "semantic", False)
         models = Models(args.device) if semantic else None
         brain = Brain(load_config(args.config), models, args.store)

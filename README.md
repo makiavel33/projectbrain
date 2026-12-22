@@ -15,43 +15,57 @@ Local RAG for software repositories. It indexes documentation and code and hands
 - Kill switch for every entry point, and a project allowlist for the agent gateway and MCP server
 - Runs entirely on your machine; the only download is the optional models
 
-## Install
+## Quick start
 
-Linux, Python 3.10 to 3.13.
-
-```bash
-git clone https://github.com/makiavel33/projectbrain.git && cd projectbrain
-python3 -m venv .venv
-.venv/bin/pip install -e .
-cp projects.example.yaml projects.yaml
-```
-
-Point `projects.yaml` at your project folders, then build the keyword index. This needs no models and is all the MCP server uses:
+Linux, Python 3.10 to 3.13 and Git.
 
 ```bash
-.venv/bin/projectbrain ingest demo_app
-.venv/bin/projectbrain search demo_app "configuration"
+git clone https://github.com/makiavel33/projectbrain.git
+python3 -m venv ~/.projectbrain
+~/.projectbrain/bin/pip install ./projectbrain
 ```
 
-For hybrid search, install the model dependencies. The first run downloads about 1.2 GB:
+Then, inside any of your repositories:
 
 ```bash
-.venv/bin/pip install -e '.[semantic]'
-.venv/bin/projectbrain ingest demo_app --semantic
-.venv/bin/projectbrain search demo_app "how does the configuration work?" --semantic
+~/.projectbrain/bin/projectbrain init
 ```
 
-## Use with Claude Code
+`init` indexes the repository, skips what `.gitignore` excludes and prints the command that connects Claude Code. Run that command once; it covers every project you add later. Nothing is written inside your repository.
 
-Run inside the repository folder:
+Run `init` again to refresh the index. To search from the terminal, use the project name that `init` printed:
 
 ```bash
-claude mcp add --scope user projectbrain -e PROJECTBRAIN_ENABLED=1 -e PROJECTBRAIN_ALLOWED_PROJECTS=demo_app -e PROJECTBRAIN_CONFIG="$PWD/projects.yaml" -e PROJECTBRAIN_STORE="$PWD/.data/qdrant" -- "$PWD/.venv/bin/projectbrain-mcp" --mode stdio
+~/.projectbrain/bin/projectbrain search my-app "storage timeout"
 ```
+
+## Optional semantic search
+
+Keyword search needs no models. For hybrid search, install the model dependencies. The first run downloads about 1.2 GB:
+
+```bash
+~/.projectbrain/bin/pip install './projectbrain[semantic]'
+~/.projectbrain/bin/projectbrain ingest my-app --semantic
+~/.projectbrain/bin/projectbrain search my-app "how does the configuration work?" --semantic
+```
+
+## Configuration
+
+Projects live in `~/.config/projectbrain/projects.yaml` and the index in `~/.local/share/projectbrain`. Use `PROJECTBRAIN_CONFIG` and `PROJECTBRAIN_STORE` to move them.
+
+```yaml
+projects:
+  my-app:
+    root: ~/code/my-app
+    respect_gitignore: true
+```
+
+The MCP server answers only when `PROJECTBRAIN_ENABLED=1` and the project is in `PROJECTBRAIN_ALLOWED_PROJECTS`: a comma-separated list, or `*` for every project in the configuration file. `init` sets both in the command it prints.
 
 ## Tests
 
 ```bash
+python3 -m venv .venv
 .venv/bin/pip install -e '.[test]'
 .venv/bin/pytest -q
 ```
@@ -86,7 +100,8 @@ On the realistic set, keyword search beat hybrid search (30 against 27) at about
 
 - The secret filter skips the whole file when it finds something that looks like a literal secret.
 - `VERIFIED` means the linked tests passed, not that they prove the statement.
-- `.gitignore` is not read; use `include` patterns or the built-in exclusions.
+- `.gitignore` is read only for projects with `respect_gitignore: true`, which `init` sets. Git submodules are then skipped.
+- The index is refreshed when you run `init` or `ingest`, not on every file change.
 
 ## License
 

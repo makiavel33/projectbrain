@@ -132,6 +132,8 @@ def load_config(path: Path, *, only: str | None = None, skip_invalid: bool = Fal
         integration_queries = cfg.get("integration_queries", {})
         if not isinstance(integration_queries, dict) or any(key not in {"project_state", "decisions", "architecture", "validated_checkpoints", "known_regressions"} or not isinstance(value, str) or not value.strip() for key, value in integration_queries.items()):
             raise ValueError(f"Invalid integration_queries: {name}")
+        if not isinstance(cfg.get("respect_gitignore", False), bool):
+            raise ValueError(f"respect_gitignore must be true or false: {name}")
         test_commands = cfg.get("test_commands", [])
         if not isinstance(test_commands, list) or any(not isinstance(item, str) or not item.strip() for item in test_commands):
             raise ValueError(f"Invalid test_commands: {name}")
@@ -160,11 +162,34 @@ def load_config(path: Path, *, only: str | None = None, skip_invalid: bool = Fal
     return data
 
 
-def candidates(root: Path, include: list[str] | None = None):
+def git_visible_files(root: Path) -> set[str] | None:
+    """Files under root that Git tracks or would track; None outside a repository.
+
+    A repository that Git cannot read is an error: indexing everything instead
+    could expose files the user chose to ignore.
+    """
+    folder = root if root.is_dir() else root.parent
+    if not any((parent / ".git").exists() for parent in (folder, *folder.parents)):
+        return None
+    env = {key: value for key, value in os.environ.items() if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+    try:
+        listed = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=folder, env=env, capture_output=True, check=True, timeout=60,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f"Git could not list the files of {folder}: {exc}") from exc
+    return {os.fsdecode(name) for name in listed.split(b"\0") if name}
+
+
+def candidates(root: Path, include: list[str] | None = None, gitignore: bool = False):
     patterns = include or ["*"]
+    visible = git_visible_files(root) if gitignore else None
 
     def wanted(path):
         relative = path.relative_to(root).as_posix() if root.is_dir() else path.name
+        if visible is not None and relative not in visible:
+            return False
         return any(fnmatch.fnmatch(relative, pattern) for pattern in patterns)
 
     def safe_file(path):
@@ -616,7 +641,7 @@ class LexicalIndex:
                 git_commit = commit(root)
                 for item in source_sets:
                     base = item["path"]
-                    for path, text in candidates(base, item.get("include")):
+                    for path, text in candidates(base, item.get("include"), project_config.get("respect_gitignore", False)):
                         relative = path.relative_to(base).as_posix() if base.is_dir() else path.name
                         source = f"{item['name']}/{relative}" if item["name"] else relative
                         evidence_class = item.get("evidence_class", "reference")
@@ -879,7 +904,7 @@ class Brain:
         
         for item in source_sets:
             base = item["path"]
-            for path, text in candidates(base, item.get("include")):
+            for path, text in candidates(base, item.get("include"), self.config["projects"][project].get("respect_gitignore", False)):
                 relative = path.relative_to(base).as_posix() if base.is_dir() else path.name
                 source = f"{item['name']}/{relative}" if item["name"] else relative
                 evidence_class = item.get("evidence_class", "reference")
@@ -945,7 +970,7 @@ class Brain:
         source_sets = configured or [{"name": "", "path": root, "include": ["*"], "evidence_class": "reference"}]
         for item in source_sets:
             base = item["path"]
-            for path, text in candidates(base, item.get("include")):
+            for path, text in candidates(base, item.get("include"), self.config["projects"][project].get("respect_gitignore", False)):
                 relative = path.relative_to(base).as_posix() if base.is_dir() else path.name
                 source = f"{item['name']}/{relative}" if item["name"] else relative
                 evidence_class = item.get("evidence_class", "reference")

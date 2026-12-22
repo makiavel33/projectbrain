@@ -30,11 +30,23 @@ LOG = logging.getLogger(__name__)
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-# Opt-in allowlist. Override with PROJECTBRAIN_ALLOWED_PROJECTS="name1,name2".
+# Opt-in allowlist. Override with PROJECTBRAIN_ALLOWED_PROJECTS="name1,name2", or "*" for
+# every project in the configuration file.
 DEFAULT_PROJECTS = "demo_app,demo_lab,demo_mobile,demo_video,demo_bot,projectbrain"
-ALLOWED_PROJECTS = frozenset(
-    name.strip() for name in os.environ.get("PROJECTBRAIN_ALLOWED_PROJECTS", DEFAULT_PROJECTS).split(",") if name.strip()
-)
+def _load_allowed_projects() -> frozenset:
+    """Read the allowlist; "*" means every project in the configuration file."""
+    names = os.environ.get("PROJECTBRAIN_ALLOWED_PROJECTS", DEFAULT_PROJECTS)
+    if names.strip() != "*":
+        return frozenset(name.strip() for name in names.split(",") if name.strip())
+    try:
+        import yaml
+        config = os.environ.get("PROJECTBRAIN_CONFIG", "~/.config/projectbrain/projects.yaml")
+        return frozenset(map(str, yaml.safe_load(Path(config).expanduser().read_text())["projects"]))
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return frozenset()
+
+
+ALLOWED_PROJECTS = _load_allowed_projects()
 ALLOWED_AGENTS = frozenset({"generic", "antigravity", "hermes", "supervisor", "codex", "chatgpt", "custom"})
 PRECEDENCE_POLICY = (
     "current Git/code/runtime/tests > validated current evidence > ProjectBrain historical context"
@@ -552,6 +564,9 @@ def resolve_default_store(override: Optional[Path] = None) -> Path:
     repo_store = Path(__file__).parents[2] / ".data" / "qdrant"
     if repo_store.exists():
         return repo_store
+    user_store = Path("~/.local/share/projectbrain/qdrant").expanduser()
+    if user_store.parent.exists():
+        return user_store
     return Path(".data/qdrant")
 
 
