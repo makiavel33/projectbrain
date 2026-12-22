@@ -14,7 +14,7 @@ import subprocess
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Tuple, Optional, List, Dict, Any
 
 import yaml
 
@@ -24,12 +24,14 @@ EMBED_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
 RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"
 RERANK_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
 INDEX_SCHEMA_VERSION = 3
-ALLOWED = {".md", ".markdown", ".txt", ".rst", ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".sh", ".yaml", ".yml", ".toml", ".json", ".sql"}
+ALLOWED = {".md", ".markdown", ".txt", ".rst", ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".gradle", ".c", ".h", ".cpp", ".hpp", ".sh", ".yaml", ".yml", ".toml", ".json", ".sql"}
 DENY_DIR = {".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "build", "dist", "target", "__pycache__", ".next", ".cache", "coverage", ".pytest_cache", "secrets", "credentials", "captures", "private"}
 DENY_NAME = re.compile(r"(^\.env($|\.)|(^|[._-])(secrets?|tokens?|credentials?|passwords?|passwd|private[._-]?keys?|api[._-]?keys?)([._-]|$)|\.(pem|key|p12|pfx|crt|pcap|pcapng|mp4|mov|avi|mkv|zip|tar|gz|db|sqlite|png|jpg|jpeg|gif|webp|pdf)$)", re.I)
 SENSITIVE = re.compile(r"(?i)(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|aws[_-]?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key)|secret|password|passwd)\s*[:=]\s*['\"]?[^\s'\"]{8,}|\b(?:ghp|github_pat|sk|hf)_[A-Za-z0-9_-]{20,}\b|(?-i:\bsk-(?:proj|ant|svcacct|or)-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{32,}|\bgh[opsur]_[A-Za-z0-9]{20,}|\bAIza[0-9A-Za-z_-]{35}|\bxox[abeoprs]-[A-Za-z0-9-]{16,})|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b)")
 
-CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp"}
+CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".gradle", ".c", ".h", ".cpp", ".hpp"}
+# Groovy calls need no "=": storePassword "literal"
+_GRADLE_SECRET = re.compile(r"""(?i)(?:password|passwd|secret|token|api_?key)\w*[ \t(]+['"][^'"$\n]{4,}['"]""")
 _SECRET_WORD = r"(?:secrets?|tokens?|credentials?|passwords?|passwd|private[._-]?keys?|api[._-]?keys?)"
 _ONLY_SECRET_WORD = re.compile(rf"{_SECRET_WORD}(?:[._-](?:prod|production|dev|staging|local|test))?", re.I)
 # Unquoted values that only point at a secret held elsewhere.
@@ -45,6 +47,8 @@ def contains_secret(text: str, suffix: str = "") -> bool:
     `password: ${DB_PASSWORD}` anywhere are references. Quoted values, known key
     formats and private keys always count.
     """
+    if suffix.lower() in {".gradle", ".kts"} and _GRADLE_SECRET.search(text):
+        return True
     for match in SENSITIVE.finditer(text):
         found = match.group()
         assigned = _ASSIGNED_VALUE.search(found)
@@ -257,11 +261,10 @@ class Models:
     min_score = 4.0
     def __init__(self, device=None):
         import torch
-        from sentence_transformers import CrossEncoder, SentenceTransformer
+        from sentence_transformers import SentenceTransformer
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         try:
             self.embedder = SentenceTransformer(EMBED_MODEL, device=self.device, revision=EMBED_REVISION)
-            self.reranker = CrossEncoder(RERANK_MODEL, device=self.device, revision=RERANK_REVISION)
         except RuntimeError as exc:
             if self.device != "cuda" or "out of memory" not in str(exc).lower():
                 raise
@@ -269,13 +272,69 @@ class Models:
             torch.cuda.empty_cache()
             self.device = "cpu"
             self.embedder = SentenceTransformer(EMBED_MODEL, device="cpu", revision=EMBED_REVISION)
-            self.reranker = CrossEncoder(RERANK_MODEL, device="cpu", revision=RERANK_REVISION)
+        self._reranker = None
+
+    @property
+    def reranker(self):
+        """Load the second model only for searches that rerank."""
+        if self._reranker is None:
+            import torch
+            from sentence_transformers import CrossEncoder
+            try:
+                self._reranker = CrossEncoder(RERANK_MODEL, device=self.device, revision=RERANK_REVISION)
+            except RuntimeError as exc:
+                if self.device != "cuda" or "out of memory" not in str(exc).lower():
+                    raise
+                LOG.warning("CUDA out of memory; reranker running on CPU")
+                torch.cuda.empty_cache()
+                self._reranker = CrossEncoder(RERANK_MODEL, device="cpu", revision=RERANK_REVISION)
+        return self._reranker
 
     def encode(self, texts):
         return self.embedder.encode(texts, normalize_embeddings=True, batch_size=16, show_progress_bar=False).tolist()
 
     def rerank(self, query, texts):
         return self.reranker.predict([(query, t) for t in texts]).tolist()
+
+
+SNIPPET_CHARS = 700
+
+
+def _fold(value: str) -> str:
+    value = unicodedata.normalize("NFKD", value)
+    return "".join(char for char in value if not unicodedata.combining(char)).lower()
+
+
+def best_window(text: str, query: str, limit: int = SNIPPET_CHARS) -> Tuple[str, int]:
+    """Return the run of whole lines that best matches the query, and its line offset.
+
+    Cutting a chunk at its first characters often drops the very line that matched.
+    Terms are compared by their first letters, a cheap way to match word variants.
+    """
+    if len(text) <= limit:
+        return text, 0
+    stems = {word[:6] for word in re.findall(r"\w+", _fold(query)) if len(word) > 2 and word not in LEXICAL_STOPWORDS}
+    lines = text.splitlines(keepends=True)
+    best = (-1.0, 0, 1)
+    for start in range(len(lines)):
+        end, size = start + 1, len(lines[start])
+        while end < len(lines) and size + len(lines[end]) <= limit:
+            size += len(lines[end])
+            end += 1
+        body = _fold("".join(lines[start:end]))
+        score = sum(1 + 0.1 * min(body.count(stem), 3) for stem in stems if stem in body)
+        if score > best[0]:
+            best = (score, start, end)
+        if end == len(lines):
+            break
+    _, start, end = best
+    window = "".join(lines[start:end])
+    if len(window) > limit:  # one very long line
+        folded = _fold(window)
+        found = [folded.find(stem) for stem in stems if stem in folded]
+        left = max(0, min(min(found, default=0) - limit // 4, len(window) - limit))
+        window = window[left:left + limit]
+    return window.strip("\n"), start
 
 
 class LexicalIndex:
@@ -701,11 +760,12 @@ class Brain:
         conn.row_factory = sqlite3.Row
         existing_docs = {}
         cursor = conn.execute(
-            "SELECT source, file_hash, evidence_class, source_role, authority_rank FROM lexical_index WHERE project = ? AND source_role NOT IN ('checkpoint_document', 'checkpoint_claim')",
+            "SELECT source, source_path, file_hash, evidence_class, source_role, authority_rank FROM lexical_index WHERE project = ? AND source_role NOT IN ('checkpoint_document', 'checkpoint_claim')",
             (project,)
         )
         for row in cursor:
             existing_docs[row["source"]] = {
+                "source_path": row["source_path"],
                 "file_hash": row["file_hash"],
                 "evidence_class": row["evidence_class"],
                 "source_role": row["source_role"],
@@ -731,7 +791,7 @@ class Brain:
                 digest = hashlib.sha256(text.encode()).hexdigest()
                 
                 existing = existing_docs.get(source)
-                if existing and existing["file_hash"] == digest and existing["evidence_class"] == evidence_class and existing["source_role"] == source_role and existing["authority_rank"] == authority_rank:
+                if existing and existing["source_path"] == str(path) and existing["file_hash"] == digest and existing["evidence_class"] == evidence_class and existing["source_role"] == source_role and existing["authority_rank"] == authority_rank:
                     stats["unchanged"] += 1
                     continue
                 
@@ -994,10 +1054,32 @@ class Brain:
                 break
         return output
 
-    def context(self, project, task, token_budget=1500, use_lexical=False):
+    def hybrid_search(self, project, query, limit=5, pool=20):
+        """Fuse keyword and semantic rankings (Reciprocal Rank Fusion), without a reranker."""
+        rankings = [self.search(project, query, limit=max(limit, pool), use_lexical=True)]
+        if self.models is not None and self.client.collection_exists(self.collection):
+            points = self.client.query_points(
+                self.collection, query=self.models.encode([query])[0], query_filter=self._filter(project),
+                limit=max(limit, pool), with_payload=True,
+            ).points
+            rankings.append([
+                {**point.payload, "semantic_score": float(point.score), "superseded_by": None,
+                 "citation": f"{project}:{point.payload['source']}#L{point.payload['line']}"}
+                for point in points
+            ])
+        fused, kept = {}, {}
+        for ranking in rankings:
+            for position, hit in enumerate(ranking):
+                key = (hit["source"], int(hit["line"] or 0), " ".join(hit["text"].split())[:80])
+                fused[key] = fused.get(key, 0.0) + 1 / (60 + position)
+                kept.setdefault(key, hit)
+        order = sorted(fused, key=fused.get, reverse=True)[:limit]
+        return [{**kept[key], "score": fused[key], "rank_score": fused[key]} for key in order]
+
+    def context(self, project, task, token_budget=1500, use_lexical=False, hybrid=False):
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
-        results = self.search(project, task, limit=10, use_lexical=use_lexical)
+        results = self.hybrid_search(project, task, limit=10) if hybrid else self.search(project, task, limit=10, use_lexical=use_lexical)
         output, used = [], 0
         tokenizer = getattr(getattr(self.models, "embedder", None), "tokenizer", None)
         for r in results:

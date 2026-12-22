@@ -56,7 +56,7 @@ from .agent import (
     resolve_default_config,
     resolve_default_store,
 )
-from .core import Brain, Models, load_config
+from .core import Brain, Models, best_window, load_config
 from .session import SessionManager
 
 LOG = logging.getLogger("projectbrain.mcp")
@@ -80,7 +80,7 @@ MCP_TOOLS_DEFINITIONS = [
     },
     {
         "name": "projectbrain_search",
-        "description": "Keyword (BM25) search over the technical memory, with citation, evidence class and authority. Prefer exact terms and identifiers. Live code and tests outrank any result; missing fields mean default values.",
+        "description": "Keyword (BM25) search over the technical memory, with citation, evidence class and authority. Prefer exact terms and identifiers. If the answer is missing, search once more with likely code words, in English and in the project language (e.g. 'session cleanup' -> 'retention prune'). Live code and tests outrank any result; missing fields mean default values.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -497,6 +497,14 @@ class ProjectBrainMCPBridge:
         except OSError:
             return True
 
+    @staticmethod
+    def _cite(hit: dict, line_offset: int) -> Optional[str]:
+        """Point the citation at the first line actually sent."""
+        citation, line = hit.get("citation"), hit.get("line")
+        if not line_offset or not citation or not str(line).isdigit() or not citation.endswith(f"#L{line}"):
+            return citation
+        return f"{citation.rsplit('#L', 1)[0]}#L{int(line) + line_offset}"
+
     def _tool_search(self, project: str, query: str, limit: int = 5, current_only: bool = False, details: bool = False) -> dict:
         """projectbrain_search implementation with structured evidence contract and deterministic capping.
         
@@ -519,12 +527,11 @@ class ProjectBrainMCPBridge:
             if current_only and r.get("is_current") is False:
                 continue
 
-            # Per-result text truncation (max 500 chars)
+            # Send the part of the chunk that matches the query, not its first characters
             raw_text = redact_secrets(r.get("text", "")) or ""
-            text_truncated = False
-            if len(raw_text) > 500:
-                raw_text = raw_text[:500] + "..."
-                text_truncated = True
+            full_length = len(raw_text)
+            raw_text, line_offset = best_window(raw_text, query)
+            text_truncated = len(raw_text) < full_length
 
             word_count = len(raw_text.split())
             if words_used + word_count > token_budget_words:
@@ -566,7 +573,7 @@ class ProjectBrainMCPBridge:
                 "source_changed": source_changed,
                 "superseded_by": r.get("superseded_by"),
                 "alternate_sources": r.get("alternate_sources"),
-                "citation": r.get("citation"),
+                "citation": self._cite(r, line_offset),
                 "file_hash": r.get("file_hash"),
                 "git_commit": r.get("git_commit"),
                 "score": round(r.get("score", 0.0), 4),

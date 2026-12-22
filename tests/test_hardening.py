@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from projectbrain.core import Brain, candidates, contains_secret, is_denied_name, load_config
+from projectbrain.core import Brain, best_window, candidates, contains_secret, is_denied_name, load_config
 from projectbrain.mcp_server import ProjectBrainMCPBridge
 from projectbrain.session import SessionManager, is_path_safe_and_within_project, is_test_command
 from projectbrain.supervisor import run_supervisor_review
@@ -177,3 +177,70 @@ def test_search_reply_is_compact_but_keeps_warnings(env):
     (root / "README.md").write_text("storage changed\n")
     hit = call(bridge, "projectbrain_search", project="demo_app", query="storage")["results"][0]
     assert hit["source_changed"] is True and hit["is_current"] is False
+
+
+def test_reply_shows_the_matching_part_of_a_long_chunk(env):
+    root, config, store = env
+    filler = "".join(f"let field_{n} = {n};\n" for n in range(45))
+    (root / "limits.txt").write_text(filler + "const STORAGE_TIMEOUT: i64 = 5000;\n")
+    Brain(load_config(config, only="demo_app"), None, store).ingest("demo_app")
+    hit = call(ProjectBrainMCPBridge(config, store), "projectbrain_search", project="demo_app", query="STORAGE_TIMEOUT")["results"][0]
+    assert "= 5000" in hit["statement"] and len(hit["statement"]) <= 700
+    first = int(hit["citation"].rsplit("#L", 1)[1])
+    assert (filler + "x").splitlines()[first - 1] == hit["statement"].splitlines()[0]
+
+
+def test_window_handles_one_long_line_and_accents():
+    text = "x " * 900 + "Configuração final" + " y" * 900
+    window, offset = best_window(text, "configuracao")
+    assert "Configuração" in window and len(window) <= 700 and offset == 0
+
+
+def test_moved_project_refreshes_paths(env, tmp_path):
+    root, config, store = env
+    Brain(load_config(config, only="demo_app"), None, store).ingest("demo_app")
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    data = json.loads(config.read_text())
+    data["projects"]["demo_app"]["root"] = str(moved)
+    config.write_text(json.dumps(data))
+    Brain(load_config(config, only="demo_app"), None, store).ingest("demo_app")
+    hit = call(ProjectBrainMCPBridge(config, store), "projectbrain_search", project="demo_app", query="storage")["results"][0]
+    assert "source_changed" not in hit
+
+
+def test_new_index_rules_force_one_recheck(env, monkeypatch):
+    from projectbrain import sync_all
+    config = env[1]
+    name = next(iter(json.loads(config.read_text())["projects"]))
+    loaded = load_config(config, only=name)
+    before = sync_all.source_fingerprint(loaded, config, [name])
+    assert before == sync_all.source_fingerprint(loaded, config, [name])
+    monkeypatch.setattr(sync_all, "INDEX_RULES_VERSION", 999)
+    assert before != sync_all.source_fingerprint(loaded, config, [name])
+
+
+@pytest.mark.parametrize("text,suffix,secret", [
+    ('storePassword "hunter2x"', ".gradle", True),
+    ("keyPassword('hunter2x')", ".kts", True),
+    ('storePassword System.getenv("STORE_PASSWORD")', ".gradle", False),
+    ("sourceCompatibility JavaVersion.VERSION_17", ".gradle", False),
+])
+def test_gradle_secrets(text, suffix, secret):
+    assert contains_secret(text, suffix) is secret
+
+
+def test_hybrid_search_fuses_both_rankings_without_reranker(env):
+    from test_core import FakeModels
+    root, config, store = env
+    (root / "a.md").write_text("raid parser combat\n")
+    (root / "b.gradle").write_text("sourceCompatibility JavaVersion.VERSION_17\n")
+    models = FakeModels()
+    brain = Brain(load_config(config, only="demo_app"), models, store)
+    brain.ingest("demo_app")
+    assert brain.hybrid_search("demo_app", "sourceCompatibility")[0]["source"] == "b.gradle"
+    hits = brain.hybrid_search("demo_app", "raid", limit=2)
+    assert hits[0]["source"] == "a.md" and len(hits) == 2 and hits[0]["score"] > hits[1]["score"]
+    assert "raid parser" in brain.context("demo_app", "raid", hybrid=True)
+    assert models.reranked == 0
+    brain.client.close()

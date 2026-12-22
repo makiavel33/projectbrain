@@ -4,7 +4,7 @@ Local RAG for software repositories. It indexes documentation and code and hands
 
 ## Features
 
-- Semantic search (Qdrant + Qwen3 Embedding 0.6B) with the Qwen3 Reranker 0.6B
+- Hybrid search in the CLI: keywords plus semantic search (Qdrant + Qwen3 Embedding 0.6B)
 - Keyword search (SQLite FTS5 / BM25), which needs no GPU or models at query time; the MCP server uses it
 - Search tuned for questions in English and Portuguese
 - Incremental indexing by SHA-256 hash
@@ -32,7 +32,7 @@ Point `projects.yaml` at your project folders, then build the keyword index. Thi
 .venv/bin/projectbrain search demo_app "configuration" --lexical
 ```
 
-For semantic search, install the models' dependencies. The first run downloads about 2.4 GB:
+For hybrid search, install the model dependencies. The first run downloads about 1.2 GB:
 
 ```bash
 .venv/bin/pip install -e '.[semantic]'

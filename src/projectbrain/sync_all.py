@@ -13,9 +13,14 @@ from .agent import ALLOWED_PROJECTS, execute_sync, is_gate_open
 from .core import Brain, Models, candidates, load_config
 
 
+# Raise when indexing rules change, so unchanged sources are checked again once.
+INDEX_RULES_VERSION = 3
+
+
 def source_fingerprint(config: dict, config_path: Path, projects: list[str]) -> str:
     """Notice source changes before loading the embedding and reranking models."""
     digest = hashlib.sha256(config_path.read_bytes())
+    digest.update(f"rules:{INDEX_RULES_VERSION}\n".encode())
     for project in projects:
         entry = config["projects"][project]
         sources = entry.get("sources") or [{"path": entry["root"], "include": ["*"]}]

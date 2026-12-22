@@ -43,9 +43,12 @@ def main():
         if args.command == "ingest":
             out = brain.ingest(args.project)
         elif args.command == "search":
-            out = brain.search(args.project, args.query, args.limit, use_lexical=lexical)
+            if lexical:
+                out = brain.search(args.project, args.query, args.limit, use_lexical=True)
+            else:
+                out = brain.hybrid_search(args.project, args.query, args.limit)
         elif args.command == "context":
-            out = brain.context(args.project, args.query, args.token_budget)
+            out = brain.context(args.project, args.query, args.token_budget, hybrid=True)
         else:
             out = brain.status(args.project)
         print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=2))
